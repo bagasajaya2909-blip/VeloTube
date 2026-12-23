@@ -3,6 +3,7 @@ name: Build Android APK
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 jobs:
@@ -42,3 +43,26 @@ jobs:
           name: VeloTube-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
+
+      - name: Decode Release Keystore (when secrets are configured)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/velotube-release.jks"
+
+      - name: Assemble Signed Release APK
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          VELOTUBE_KEYSTORE_PATH: ${{ runner.temp }}/velotube-release.jks
+          VELOTUBE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VELOTUBE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VELOTUBE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleRelease
+
+      - name: Upload VeloTube Release APK
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeloTube-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 90

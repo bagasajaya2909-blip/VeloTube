@@ -13,6 +13,8 @@
     "build:mobile": "CAPACITOR_BUILD=true vite build",
     "cap:sync": "npm run build:mobile && npx cap sync android",
     "apk:debug": "npm run cap:sync && ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleDebug",
+    "apk:release": "npm run cap:sync && ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleRelease",
+    "aab:release": "npm run cap:sync && ./android/gradlew -p android --init-script maven-mirror.init.gradle bundleRelease",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
