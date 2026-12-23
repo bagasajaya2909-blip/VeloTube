@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
@@ -641,6 +642,10 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   }, [loadCloudBucket, notifySyncError, syncBucketToCloud]);
 
   const signInWithGoogle = useCallback(async () => {
+    if (Capacitor.isNativePlatform()) {
+      onNotify?.('Mode APK mandiri aktif · gunakan Ekspor/Impor JSON di Profil untuk backup');
+      return;
+    }
     try {
       await signInWithPopup(auth, googleProvider);
       onNotify?.('Terhubung ke Firebase Cloud');

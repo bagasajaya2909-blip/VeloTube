@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type {
   DislikeStats,
   HomeCategory,
@@ -9,6 +10,19 @@ import type {
   VideoQualityOption,
   YouTubeComment,
 } from '../types';
+import {
+  nativeFetchDislikeStats,
+  nativeFetchHomeFeedByCategory,
+  nativeFetchSearchSuggestions,
+  nativeFetchSponsorSegments,
+  nativeFetchSubscriptionsFeed,
+  nativeFetchVideoComments,
+  nativeFetchVideoDetail,
+  nativeResolveYouTubeUrl,
+  nativeSearchYouTube,
+} from './nativeYoutubeService';
+
+const isNativeApk = () => Capacitor.isNativePlatform();
 
 export interface VideoDetailResponse {
   video: VideoItem;
@@ -46,6 +60,7 @@ export function looksLikeYouTubeUrl(input: string): boolean {
 export async function fetchSearchSuggestions(query: string, signal?: AbortSignal): Promise<string[]> {
   const clean = query.trim();
   if (clean.length < 2 || looksLikeYouTubeUrl(clean)) return [];
+  if (isNativeApk()) return nativeFetchSearchSuggestions(clean);
   const res = await fetch(`/api/youtube/suggest?q=${encodeURIComponent(clean)}`, { signal });
   if (!res.ok) return [];
   const data = (await res.json()) as { suggestions?: string[] };
@@ -61,6 +76,7 @@ export async function fetchHomeFeedByCategory(
   },
   signal?: AbortSignal
 ): Promise<VideoItem[]> {
+  if (isNativeApk()) return nativeFetchHomeFeedByCategory(params);
   const qs = new URLSearchParams({
     category: params.category,
     topic: params.topic,
@@ -76,6 +92,7 @@ export async function fetchHomeFeedByCategory(
 }
 
 export async function searchYouTube(query: string, hideShorts: boolean, signal?: AbortSignal): Promise<VideoItem[]> {
+  if (isNativeApk()) return nativeSearchYouTube(query, hideShorts);
   const params = new URLSearchParams({
     q: query.trim(),
     hideShorts: String(hideShorts),
@@ -91,6 +108,7 @@ export async function fetchVideoDetail(
   hideShorts: boolean,
   signal?: AbortSignal
 ): Promise<VideoDetailResponse> {
+  if (isNativeApk()) return nativeFetchVideoDetail(videoId, hideShorts);
   const params = new URLSearchParams({ hideShorts: String(hideShorts) });
   const res = await fetch(`/api/youtube/video/${encodeURIComponent(videoId)}?${params.toString()}`, { signal });
   if (!res.ok) throw new Error('Gagal memuat detail video.');
@@ -104,12 +122,14 @@ export async function fetchVideoComments(
   comments: YouTubeComment[];
   available: boolean;
 }> {
+  if (isNativeApk()) return nativeFetchVideoComments(videoId);
   const res = await fetch(`/api/youtube/comments/${encodeURIComponent(videoId)}`, { signal });
   if (!res.ok) return { comments: [], available: false };
   return (await res.json()) as { comments: YouTubeComment[]; available: boolean };
 }
 
 export async function resolveYouTubeUrl(url: string, signal?: AbortSignal): Promise<ResolveResult> {
+  if (isNativeApk()) return nativeResolveYouTubeUrl(url);
   const params = new URLSearchParams({ url: url.trim() });
   const res = await fetch(`/api/youtube/resolve?${params.toString()}`, { signal });
   const data = (await res.json()) as ResolveResult & { error?: string };
@@ -125,6 +145,7 @@ export async function fetchSubscriptionsFeed(
   signal?: AbortSignal
 ): Promise<VideoItem[]> {
   if (channelIds.length === 0) return [];
+  if (isNativeApk()) return nativeFetchSubscriptionsFeed(channelIds, hideShorts);
   const params = new URLSearchParams({
     channelIds: channelIds.join(','),
     hideShorts: String(hideShorts),
@@ -141,6 +162,7 @@ export async function fetchSponsorSegments(
   signal?: AbortSignal
 ): Promise<SponsorSegment[]> {
   if (!videoId || categories.length === 0) return [];
+  if (isNativeApk()) return nativeFetchSponsorSegments(videoId, categories);
   const params = new URLSearchParams({
     videoId,
     categories: categories.join(','),
@@ -152,6 +174,7 @@ export async function fetchSponsorSegments(
 }
 
 export async function fetchDislikeStats(videoId: string, signal?: AbortSignal): Promise<DislikeStats> {
+  if (isNativeApk()) return nativeFetchDislikeStats(videoId);
   const res = await fetch(`/api/youtube/dislikes?videoId=${encodeURIComponent(videoId)}`, { signal });
   if (!res.ok) {
     return { available: false, likes: 0, dislikes: 0, rating: 0, viewCount: 0 };

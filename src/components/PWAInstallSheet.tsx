@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { Download, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -15,7 +16,7 @@ export const PWAInstallTrigger: React.FC<{ compact?: boolean }> = ({ compact = f
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showGuide]);
 
-  if (isInstalled) return null;
+  if (isInstalled || Capacitor.isNativePlatform()) return null;
 
   const handleClick = async () => {
     if (isInstallable) {
