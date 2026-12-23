@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUp,
   Bookmark,
+  ClipboardPaste,
+  Clock,
   Cloud,
   CloudOff,
   Compass,
@@ -10,16 +13,20 @@ import {
   Menu,
   Play,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
+  Shuffle,
   SlidersHorizontal,
   Trash2,
   Tv,
   X,
 } from 'lucide-react';
+import { DownloadModal } from './components/DownloadModal';
 import { ExtensionsDeck } from './components/ExtensionsDeck';
 import { OfflineBanner, PWAInstallTrigger } from './components/PWAInstallSheet';
 import { ProfileModal } from './components/ProfileModal';
+import { PullToRefresh } from './components/PullToRefresh';
 import { UnifiedPlayer, type UnifiedPlayerHandle } from './components/UnifiedPlayer';
 import { VideoCard } from './components/VideoCard';
 import { WatchDetailsPanel } from './components/WatchDetailsPanel';
@@ -50,6 +57,21 @@ import type {
   YouTubeComment,
 } from './types';
 
+const RECENT_SEARCHES_KEY = 'velotube_recent_searches_v1';
+
+function loadRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 8)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -71,9 +93,13 @@ export default function App() {
 
   const [view, setView] = useState<AppView>('home');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const lastBackPressRef = useRef<number>(0);
 
-  // Search, Autocomplete & Home Feed state
+  // Search, Autocomplete, Recent Searches & Home Feed state
   const [searchInput, setSearchInput] = useState('');
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
@@ -252,34 +278,73 @@ export default function App() {
     []
   );
 
-  const runSearchQuery = useCallback(async (query: string, hideShorts: boolean) => {
+  const saveRecentSearch = useCallback((query: string) => {
     const clean = query.trim();
-    if (!clean) return;
-    feedAbortRef.current?.abort();
-    const controller = new AbortController();
-    feedAbortRef.current = controller;
+    if (!clean || clean.length < 2) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+      try {
+        localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  }, []);
 
-    setFeedLoading(true);
-    setFeedError(null);
-    setResolvedChannel(null);
-    setResolvedPlaylistTitle(null);
-    setSearchModeQuery(clean);
-    setShowSuggestions(false);
+  const removeRecentSearch = useCallback((query: string) => {
+    setRecentSearches((prev) => {
+      const next = prev.filter((item) => item !== query);
+      try {
+        localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  }, []);
+
+  const clearRecentSearches = useCallback(() => {
+    setRecentSearches([]);
     try {
-      const items = await searchYouTube(clean, hideShorts, controller.signal);
-      if (!controller.signal.aborted) {
-        setFeedVideos(items);
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setFeedError(err instanceof Error ? err.message : 'Gagal mencari video.');
-      }
-    } finally {
-      if (!controller.signal.aborted) {
-        setFeedLoading(false);
-      }
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+    } catch {
+      // ignore storage quota
     }
   }, []);
+
+  const runSearchQuery = useCallback(
+    async (query: string, hideShorts: boolean) => {
+      const clean = query.trim();
+      if (!clean) return;
+      saveRecentSearch(clean);
+      feedAbortRef.current?.abort();
+      const controller = new AbortController();
+      feedAbortRef.current = controller;
+
+      setFeedLoading(true);
+      setFeedError(null);
+      setResolvedChannel(null);
+      setResolvedPlaylistTitle(null);
+      setSearchModeQuery(clean);
+      setShowSuggestions(false);
+      try {
+        const items = await searchYouTube(clean, hideShorts, controller.signal);
+        if (!controller.signal.aborted) {
+          setFeedVideos(items);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setFeedError(err instanceof Error ? err.message : 'Gagal mencari video.');
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setFeedLoading(false);
+        }
+      }
+    },
+    [saveRecentSearch]
+  );
 
   // Only fetch Home feed when viewing Home and inputs actually changed (avoids wasted background fetches on Watch)
   useEffect(() => {
@@ -483,6 +548,197 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [view, activeVideo]);
 
+  // Show floating Scroll-to-Top button after scrolling down
+  useEffect(() => {
+    const onScroll = () => {
+      setShowScrollTop(window.scrollY > 450);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  // Smart Android hardware/gesture Back navigation (registered on window for MainActivity.java)
+  useEffect(() => {
+    const win = window as Window & { __velotubeHandleBack?: () => boolean };
+    win.__velotubeHandleBack = () => {
+      if (downloadModalOpen) {
+        setDownloadModalOpen(false);
+        return true;
+      }
+      if (profileModalOpen) {
+        setProfileModalOpen(false);
+        return true;
+      }
+      if (showSuggestions) {
+        setShowSuggestions(false);
+        return true;
+      }
+      if (view === 'watch') {
+        setView('home');
+        return true;
+      }
+      if (view !== 'home') {
+        setView('home');
+        return true;
+      }
+      if (searchModeQuery || resolvedChannel || resolvedPlaylistTitle) {
+        setSearchInput('');
+        setResolvedChannel(null);
+        setResolvedPlaylistTitle(null);
+        setSearchModeQuery(null);
+        lastHomeKeyRef.current = '';
+        void loadCategoryFeed(
+          homeCategory,
+          activeProfile.homeTopic,
+          subscribedChannelIdsKey,
+          activeProfile.hideShorts
+        );
+        return true;
+      }
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        return false;
+      }
+      lastBackPressRef.current = now;
+      notify('Tekan kembali sekali lagi untuk keluar');
+      return true;
+    };
+    return () => {
+      delete win.__velotubeHandleBack;
+    };
+  }, [
+    downloadModalOpen,
+    profileModalOpen,
+    showSuggestions,
+    view,
+    searchModeQuery,
+    resolvedChannel,
+    resolvedPlaylistTitle,
+    homeCategory,
+    activeProfile.homeTopic,
+    activeProfile.hideShorts,
+    subscribedChannelIdsKey,
+    loadCategoryFeed,
+    notify,
+  ]);
+
+  // Pull-to-Refresh handler across Home and Subscriptions
+  const handlePullRefresh = useCallback(async () => {
+    if (view === 'home') {
+      if (searchModeQuery) {
+        await runSearchQuery(searchModeQuery, activeProfile.hideShorts);
+      } else {
+        lastHomeKeyRef.current = '';
+        await loadCategoryFeed(
+          homeCategory,
+          activeProfile.homeTopic,
+          subscribedChannelIdsKey,
+          activeProfile.hideShorts
+        );
+      }
+      notify('Beranda diperbarui');
+      return;
+    }
+    if (view === 'subscriptions') {
+      const realIds = activeBucket.subscriptions
+        .map((s) => s.channelId)
+        .filter((id) => /^UC[a-zA-Z0-9_-]{22}$/.test(id));
+      if (realIds.length > 0) {
+        setSubFeedLoading(true);
+        try {
+          const items = await fetchSubscriptionsFeed(realIds, activeProfile.hideShorts);
+          setSubFeedVideos(items);
+          notify('Feed langganan diperbarui');
+        } finally {
+          setSubFeedLoading(false);
+        }
+      } else {
+        notify('Belum ada channel langganan');
+      }
+      return;
+    }
+    notify('Tampilan sudah terbaru');
+  }, [
+    view,
+    searchModeQuery,
+    runSearchQuery,
+    activeProfile.hideShorts,
+    activeProfile.homeTopic,
+    homeCategory,
+    subscribedChannelIdsKey,
+    loadCategoryFeed,
+    activeBucket.subscriptions,
+    notify,
+  ]);
+
+  // 1-Tap Paste YouTube Link / Search Text from Clipboard
+  const handlePasteLink = useCallback(async () => {
+    try {
+      if (!navigator.clipboard?.readText) {
+        searchInputRef.current?.focus();
+        notify('Tekan lama kolom cari untuk menempel tautan');
+        return;
+      }
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) {
+        notify('Clipboard kosong');
+        return;
+      }
+      setSearchInput(clip);
+      setShowSuggestions(false);
+      if (looksLikeYouTubeUrl(clip) || /^[a-zA-Z0-9_-]{11}$/.test(clip)) {
+        setFeedLoading(true);
+        setFeedError(null);
+        setSearchModeQuery(null);
+        try {
+          const resolved = await resolveYouTubeUrl(clip);
+          if (resolved.type === 'video') {
+            setFeedLoading(false);
+            void openVideo({
+              videoId: resolved.videoId,
+              title: 'Memuat video...',
+              channelName: 'YouTube',
+              channelId: '',
+              channelUrl: '',
+              thumbnail: `https://i.ytimg.com/vi/${resolved.videoId}/hqdefault.jpg`,
+              durationSec: 0,
+              durationLabel: '',
+              views: 0,
+              viewsLabel: '',
+              publishedLabel: '',
+              description: '',
+              isShort: false,
+            });
+            return;
+          }
+          if (resolved.type === 'playlist') {
+            setResolvedChannel(null);
+            setResolvedPlaylistTitle(`${resolved.title} · ${resolved.author}`);
+            setFeedVideos(resolved.videos);
+            setView('home');
+            notify(`Playlist dimuat (${resolved.videos.length} video)`);
+          } else if (resolved.type === 'channel') {
+            setResolvedPlaylistTitle(null);
+            setResolvedChannel(resolved.channel);
+            setFeedVideos(resolved.videos);
+            setView('home');
+            notify(`Channel: ${resolved.channel.name}`);
+          }
+        } catch (err) {
+          notify(err instanceof Error ? err.message : 'Tautan tidak valid');
+        } finally {
+          setFeedLoading(false);
+        }
+      } else {
+        setView('home');
+        void runSearchQuery(clip, activeProfile.hideShorts);
+      }
+    } catch {
+      searchInputRef.current?.focus();
+      notify('Izinkan akses clipboard atau tempel manual');
+    }
+  }, [activeProfile.hideShorts, notify, openVideo, runSearchQuery]);
+
   const watchLaterSet = useMemo(() => {
     const wl = activeBucket.playlists.find((p) => p.isWatchLater);
     return new Set((wl?.items || []).map((i) => i.videoId));
@@ -633,7 +889,7 @@ export default function App() {
               autoComplete="off"
               className="w-full h-10 pl-10 pr-9 rounded-full bg-[#121215] border border-[#26262C] focus:border-[var(--primary)] text-sm text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none transition-colors"
             />
-            {searchInput && (
+            {searchInput ? (
               <button
                 type="button"
                 onClick={() => {
@@ -645,6 +901,16 @@ export default function App() {
                 className="absolute right-2.5 w-6 h-6 rounded-full hover:bg-[#26262C] flex items-center justify-center text-[#A1A1AA]"
               >
                 <X className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handlePasteLink()}
+                aria-label="Tempel link dari clipboard"
+                title="Tempel link atau pencarian dari clipboard"
+                className="absolute right-2 w-7 h-7 rounded-full hover:bg-[#26262C] flex items-center justify-center text-[#A1A1AA] hover:text-white transition-colors"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -675,6 +941,56 @@ export default function App() {
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {showSuggestions && !searchInput.trim() && recentSearches.length > 0 && (
+            <div className="absolute left-0 right-0 top-12 z-40 rounded-2xl bg-[#121215] border border-[#26262C] py-1.5 shadow-2xl overflow-hidden">
+              <div className="px-3.5 py-1.5 flex items-center justify-between text-[11px] text-[#71717A]">
+                <span>Pencarian terakhir</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    clearRecentSearches();
+                  }}
+                  className="hover:text-[#F4F4F5] transition-colors"
+                >
+                  Hapus semua
+                </button>
+              </div>
+              {recentSearches.map((item) => (
+                <div
+                  key={item}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2 hover:bg-[#18181C] transition-colors"
+                >
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setSearchInput(item);
+                      setShowSuggestions(false);
+                      setView('home');
+                      void runSearchQuery(item, activeProfile.hideShorts);
+                    }}
+                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left text-sm text-[#D4D4D8] hover:text-white"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+                    <span className="truncate">{item}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Hapus ${item}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      removeRecentSearch(item);
+                    }}
+                    className="w-6 h-6 rounded-full hover:bg-[#26262C] flex items-center justify-center text-[#71717A] hover:text-white shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </form>
@@ -871,7 +1187,11 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Main Scrollable Viewport */}
+        {/* Main Scrollable Viewport with Native-Feel Pull-to-Refresh */}
+        <PullToRefresh
+          disabled={profileModalOpen || view === 'watch'}
+          onRefresh={handlePullRefresh}
+        >
         <main className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 pt-4 pb-24 lg:pb-10">
           {/* PERSISTENT WATCH STAGE + FLOATING MINI-PLAYER (Single mounted player = zero playback drop) */}
           {activeVideo && (
@@ -983,30 +1303,47 @@ export default function App() {
                       onCopyTimestampLink={() => {
                         const sec = Math.floor(playerRef.current?.getCurrentTime() || 0);
                         const shareUrl = `https://youtu.be/${activeVideo.videoId}${sec > 0 ? `?t=${sec}` : ''}`;
-                        const fallbackCopy = () => {
-                          try {
-                            const ta = document.createElement('textarea');
-                            ta.value = shareUrl;
-                            ta.style.position = 'fixed';
-                            ta.style.opacity = '0';
-                            document.body.appendChild(ta);
-                            ta.select();
-                            const ok = document.execCommand('copy');
-                            document.body.removeChild(ta);
-                            notify(ok ? 'Tautan timestamp disalin' : 'Gagal menyalin tautan');
-                          } catch {
-                            notify('Gagal menyalin tautan');
+                        const copyToClipboard = () => {
+                          const fallbackCopy = () => {
+                            try {
+                              const ta = document.createElement('textarea');
+                              ta.value = shareUrl;
+                              ta.style.position = 'fixed';
+                              ta.style.opacity = '0';
+                              document.body.appendChild(ta);
+                              ta.select();
+                              const ok = document.execCommand('copy');
+                              document.body.removeChild(ta);
+                              notify(ok ? 'Tautan timestamp disalin' : 'Gagal menyalin tautan');
+                            } catch {
+                              notify('Gagal menyalin tautan');
+                            }
+                          };
+                          if (navigator.clipboard?.writeText) {
+                            navigator.clipboard
+                              .writeText(shareUrl)
+                              .then(() => notify('Tautan timestamp disalin'))
+                              .catch(fallbackCopy);
+                          } else {
+                            fallbackCopy();
                           }
                         };
-                        if (navigator.clipboard?.writeText) {
-                          navigator.clipboard
-                            .writeText(shareUrl)
-                            .then(() => notify('Tautan timestamp disalin'))
-                            .catch(fallbackCopy);
+
+                        if (typeof navigator.share === 'function') {
+                          navigator
+                            .share({
+                              title: activeVideo.title,
+                              url: shareUrl,
+                            })
+                            .catch((err) => {
+                              if (err instanceof Error && err.name === 'AbortError') return;
+                              copyToClipboard();
+                            });
                         } else {
-                          fallbackCopy();
+                          copyToClipboard();
                         }
                       }}
+                      onOpenDownload={() => setDownloadModalOpen(true)}
                       onAddNote={(text) => {
                         const now = playerRef.current?.getCurrentTime() || 0;
                         void store.addTimestampNote(activeVideo, now, text);
@@ -1290,9 +1627,22 @@ export default function App() {
           {view === 'subscriptions' && (
             <div className="mx-auto max-w-[1440px] space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h1 className="font-display text-lg font-bold text-white">
-                  Langganan · {activeProfile.name}
-                </h1>
+                <div className="flex items-center gap-2.5">
+                  <h1 className="font-display text-lg font-bold text-white">
+                    Langganan · {activeProfile.name}
+                  </h1>
+                  <button
+                    type="button"
+                    disabled={store.youtubeSyncing}
+                    onClick={() => void store.syncYouTubeAccount()}
+                    className="h-9 px-3 rounded-xl bg-[#18181C] hover:bg-[#222228] disabled:opacity-60 border border-[#26262C] text-xs font-medium text-[#F4F4F5] inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[var(--primary)] ${store.youtubeSyncing ? 'animate-spin' : ''}`}
+                    />
+                    <span>{store.youtubeSyncing ? 'Menyinkronkan...' : 'Sinkron YouTube'}</span>
+                  </button>
+                </div>
                 <form onSubmit={handleAddChannelByUrl} className="flex gap-2 w-full sm:w-auto">
                   <input
                     type="text"
@@ -1311,12 +1661,21 @@ export default function App() {
               </div>
 
               {activeBucket.subscriptions.length === 0 ? (
-                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-10 text-center space-y-2">
+                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-10 text-center space-y-3">
                   <Tv className="w-8 h-8 text-[#71717A] mx-auto" />
                   <p className="text-sm font-medium text-[#F4F4F5]">Belum ada channel di profil {activeProfile.name}</p>
                   <p className="text-xs text-[#A1A1AA]">
-                    Klik Subscribe saat menonton atau tempel tautan channel di atas.
+                    Tarik otomatis channel langganan dari akun YouTube Anda atau tempel tautan channel di atas.
                   </p>
+                  <button
+                    type="button"
+                    disabled={store.youtubeSyncing}
+                    onClick={() => void store.syncYouTubeAccount()}
+                    className="h-10 px-4 rounded-xl bg-[var(--primary)] hover:bg-[var(--primary-hover)] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${store.youtubeSyncing ? 'animate-spin' : ''}`} />
+                    <span>{store.youtubeSyncing ? 'Menyinkronkan...' : 'Tarik dari Akun YouTube'}</span>
+                  </button>
                 </div>
               ) : (
                 <>
@@ -1405,30 +1764,44 @@ export default function App() {
                   ))}
                 </div>
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!newPlaylistDraft.trim()) return;
-                    void store.createPlaylist(newPlaylistDraft);
-                    setNewPlaylistDraft('');
-                  }}
-                  className="flex gap-2"
-                >
-                  <input
-                    type="text"
-                    value={newPlaylistDraft}
-                    onChange={(e) => setNewPlaylistDraft(e.target.value)}
-                    placeholder="Playlist baru..."
-                    maxLength={60}
-                    className="w-44 h-10 px-3 rounded-xl bg-[#121215] border border-[#26262C] text-xs text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[var(--primary)]"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    type="submit"
-                    className="h-10 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-white"
+                    type="button"
+                    disabled={store.youtubeSyncing}
+                    onClick={() => void store.syncYouTubeAccount()}
+                    className="h-10 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] disabled:opacity-60 border border-[#26262C] text-xs font-medium text-[#F4F4F5] inline-flex items-center gap-1.5"
                   >
-                    Buat
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[var(--primary)] ${store.youtubeSyncing ? 'animate-spin' : ''}`}
+                    />
+                    <span>{store.youtubeSyncing ? 'Menyinkronkan...' : 'Sinkron YouTube'}</span>
                   </button>
-                </form>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!newPlaylistDraft.trim()) return;
+                      void store.createPlaylist(newPlaylistDraft);
+                      setNewPlaylistDraft('');
+                    }}
+                    className="flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={newPlaylistDraft}
+                      onChange={(e) => setNewPlaylistDraft(e.target.value)}
+                      placeholder="Playlist baru..."
+                      maxLength={60}
+                      className="w-40 sm:w-44 h-10 px-3 rounded-xl bg-[#121215] border border-[#26262C] text-xs text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[var(--primary)]"
+                    />
+                    <button
+                      type="submit"
+                      className="h-10 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-white"
+                    >
+                      Buat
+                    </button>
+                  </form>
+                </div>
               </div>
 
               {selectedPlaylist && selectedPlaylist.items.length > 0 ? (
@@ -1437,7 +1810,7 @@ export default function App() {
                     <h2 className="font-display text-base font-bold text-white">
                       {selectedPlaylist.name}
                     </h2>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {!selectedPlaylist.isWatchLater && (
                         <button
                           type="button"
@@ -1448,7 +1821,33 @@ export default function App() {
                           className="h-9 px-3 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          Hapus Playlist
+                          Hapus
+                        </button>
+                      )}
+                      {selectedPlaylist.items.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const shuffled: VideoItem[] = selectedPlaylist.items.map((i) => ({
+                              ...i,
+                              channelUrl: '',
+                              views: 0,
+                              viewsLabel: '',
+                              publishedLabel: '',
+                              description: '',
+                              isShort: false,
+                            }));
+                            for (let idx = shuffled.length - 1; idx > 0; idx--) {
+                              const j = Math.floor(Math.random() * (idx + 1));
+                              [shuffled[idx], shuffled[j]] = [shuffled[j], shuffled[idx]];
+                            }
+                            notify(`Memutar acak (${shuffled.length} video)`);
+                            void openVideo(shuffled[0], shuffled);
+                          }}
+                          className="h-9 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#F4F4F5] inline-flex items-center gap-1.5"
+                        >
+                          <Shuffle className="w-3.5 h-3.5" />
+                          Acak
                         </button>
                       )}
                       <button
@@ -1501,21 +1900,32 @@ export default function App() {
                   <Bookmark className="w-8 h-8 text-[#71717A] mx-auto" />
                   <p className="text-sm font-medium text-[#F4F4F5]">Koleksi masih kosong</p>
                   <p className="text-xs text-[#A1A1AA]">
-                    Simpan video favorit ke profil {activeProfile.name} agar mudah diputar ulang.
+                    Tarik playlist &amp; video disukai langsung dari akun YouTube Anda atau simpan video favorit.
                   </p>
-                  {selectedPlaylist && !selectedPlaylist.isWatchLater && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => {
-                        void store.deletePlaylist(selectedPlaylist.id);
-                        setSelectedPlaylistId('watch-later');
-                      }}
-                      className="h-9 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
+                      disabled={store.youtubeSyncing}
+                      onClick={() => void store.syncYouTubeAccount()}
+                      className="h-9 px-4 rounded-xl bg-[var(--primary)] hover:bg-[var(--primary-hover)] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Hapus Playlist Ini
+                      <RefreshCw className={`w-3.5 h-3.5 ${store.youtubeSyncing ? 'animate-spin' : ''}`} />
+                      <span>{store.youtubeSyncing ? 'Menyinkronkan...' : 'Tarik Playlist YouTube'}</span>
                     </button>
-                  )}
+                    {selectedPlaylist && !selectedPlaylist.isWatchLater && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void store.deletePlaylist(selectedPlaylist.id);
+                          setSelectedPlaylistId('watch-later');
+                        }}
+                        className="h-9 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus Playlist Ini
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1640,7 +2050,23 @@ export default function App() {
             </div>
           )}
         </main>
+        </PullToRefresh>
       </div>
+
+      {/* Floating Scroll-to-Top Button */}
+      {showScrollTop && view !== 'watch' && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label="Kembali ke atas"
+          title="Kembali ke atas"
+          className={`fixed right-4 z-20 w-10 h-10 rounded-full bg-[#18181C]/95 hover:bg-[#222228] border border-[#3F3F46] text-[#F4F4F5] shadow-xl flex items-center justify-center transition-all active:scale-95 ${
+            activeVideo ? 'bottom-36 lg:bottom-24' : 'bottom-20 lg:bottom-6'
+          }`}
+        >
+          <ArrowUp className="w-4 h-4" />
+        </button>
+      )}
 
       {/* Android Mobile Bottom Thumb Navigation Bar (≤15% sticky height cap, 44px+ hitboxes) */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09090B]/95 backdrop-blur-md border-t border-[#26262C] pb-safe">
@@ -1658,7 +2084,13 @@ export default function App() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setView(tab.id)}
+                onClick={() => {
+                  if (active) {
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  } else {
+                    setView(tab.id);
+                  }
+                }}
                 className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
                   active ? 'text-[var(--primary)]' : 'text-[#A1A1AA]'
                 }`}
@@ -1688,14 +2120,16 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Profile Switcher / Editor / Google Auth / JSON Backup Modal & Bottom Sheet */}
+      {/* Profile Switcher / Editor / Google Auth / YouTube Sync / JSON Backup Modal & Bottom Sheet */}
       <ProfileModal
         open={profileModalOpen}
         profiles={store.profiles}
         activeProfileId={activeProfile.id}
         user={store.user}
         syncing={store.syncing}
+        youtubeSyncing={store.youtubeSyncing}
         onSignInGoogle={() => void store.signInWithGoogle()}
+        onSyncYouTube={() => void store.syncYouTubeAccount()}
         onLogout={() => void store.logout()}
         onClose={() => setProfileModalOpen(false)}
         onSwitch={store.switchProfile}
@@ -1704,6 +2138,15 @@ export default function App() {
         onDelete={(id) => void store.deleteProfile(id)}
         onExportJson={store.exportProfilesJson}
         onImportJson={store.importProfilesJson}
+      />
+
+      {/* Video / MP3 Download Bottom Sheet */}
+      <DownloadModal
+        open={downloadModalOpen}
+        video={activeVideo}
+        playback={videoDetail?.playback}
+        onClose={() => setDownloadModalOpen(false)}
+        onNotify={notify}
       />
 
       {/* Compact Toast Feedback */}

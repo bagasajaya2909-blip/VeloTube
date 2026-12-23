@@ -31,6 +31,13 @@ import {
   OperationType,
   reportFirestoreError,
 } from '../lib/firebase';
+import {
+  fetchYouTubeAccountData,
+  mergeSyncedPlaylists,
+  mergeSyncedSubscriptions,
+  YOUTUBE_READONLY_SCOPE,
+  YouTubeApiSyncError,
+} from '../lib/youtubeAccountSync';
 import type {
   AccentKey,
   AvatarKey,
@@ -354,6 +361,7 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [youtubeSyncing, setYoutubeSyncing] = useState(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -755,6 +763,116 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     setState(createInitialLocalState());
     onNotify?.('Keluar · Mode lokal bersih aktif');
   }, [clearAllDebounceTimers, onNotify]);
+
+  const syncYouTubeAccount = useCallback(async () => {
+    if (youtubeSyncing) return;
+    setYoutubeSyncing(true);
+    try {
+      let accessToken: string | null = null;
+
+      if (Capacitor.isNativePlatform()) {
+        if (!googleWebClientId) {
+          onNotify?.('Konfigurasi Google Client ID belum tersedia');
+          return;
+        }
+        if (!socialLoginInitializedRef.current) {
+          await SocialLogin.initialize({
+            google: {
+              webClientId: googleWebClientId,
+              mode: 'online',
+              skipAuthOnlyAuthorizationAfterSignIn: true,
+            },
+          });
+          socialLoginInitializedRef.current = true;
+        }
+
+        const res = await SocialLogin.login({
+          provider: 'google',
+          options: {
+            scopes: [YOUTUBE_READONLY_SCOPE],
+            forceRefreshToken: true,
+          },
+        });
+
+        if (res.result.responseType === 'online') {
+          accessToken = res.result.accessToken?.token || null;
+          if (!auth.currentUser && res.result.idToken) {
+            await signInWithCredential(auth, GoogleAuthProvider.credential(res.result.idToken));
+          }
+        }
+      } else {
+        const ytProvider = new GoogleAuthProvider();
+        ytProvider.addScope(YOUTUBE_READONLY_SCOPE);
+        ytProvider.setCustomParameters({ prompt: 'consent select_account' });
+        const result = await signInWithPopup(auth, ytProvider);
+        const cred = GoogleAuthProvider.credentialFromResult(result);
+        accessToken = cred?.accessToken || null;
+      }
+
+      if (!accessToken) {
+        onNotify?.('Token izin YouTube tidak diterima · izinkan akses YouTube lalu coba lagi');
+        return;
+      }
+
+      onNotify?.('Menarik playlist & langganan dari YouTube...');
+      const imported = await fetchYouTubeAccountData(accessToken);
+
+      const profileId = activeProfile.id;
+      const currentBucket = stateRef.current.buckets[profileId] || createDefaultBucket();
+      const mergedPlaylists = mergeSyncedPlaylists(currentBucket.playlists, imported.playlists);
+      const mergedSubscriptions = mergeSyncedSubscriptions(
+        currentBucket.subscriptions,
+        imported.subscriptions
+      );
+
+      const nextBucket: ProfileDataBucket = {
+        ...currentBucket,
+        playlists: mergedPlaylists,
+        subscriptions: mergedSubscriptions,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        buckets: {
+          ...prev.buckets,
+          [profileId]: nextBucket,
+        },
+      }));
+
+      const activeUid = auth.currentUser?.uid || user?.uid;
+      if (activeUid) {
+        await syncBucketToCloud(activeUid, sanitizeId(profileId), nextBucket);
+      }
+
+      onNotify?.(
+        `Sinkron YouTube selesai: ${imported.playlists.length} playlist & ${imported.subscriptions.length} channel`
+      );
+    } catch (err) {
+      if (err instanceof YouTubeApiSyncError) {
+        onNotify?.(err.message);
+        return;
+      }
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const message = err instanceof Error ? err.message : String(err || '');
+      const lower = `${code} ${message}`.toLowerCase();
+      if (
+        lower.includes('cancel') ||
+        lower.includes('user_cancelled') ||
+        lower.includes('popup-closed-by-user') ||
+        lower.includes('dismiss')
+      ) {
+        return;
+      }
+      console.error('[VeloTube YouTube Sync]', err);
+      const detail = (code || message).replace(/\s+/g, ' ').slice(0, 80);
+      onNotify?.(detail ? `Sinkron YouTube gagal: ${detail}` : 'Sinkron YouTube gagal');
+    } finally {
+      setYoutubeSyncing(false);
+    }
+  }, [youtubeSyncing, activeProfile.id, user, syncBucketToCloud, onNotify]);
 
   const switchProfile = useCallback(
     (profileId: string) => {
@@ -1652,11 +1770,13 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     user,
     authReady,
     syncing,
+    youtubeSyncing,
     profiles: state.profiles,
     activeProfile,
     activeBucket,
     compactRail: state.compactRail,
     signInWithGoogle,
+    syncYouTubeAccount,
     logout,
     switchProfile,
     toggleCompactRail,

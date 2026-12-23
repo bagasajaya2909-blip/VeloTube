@@ -5,6 +5,7 @@ import {
   Bookmark,
   Check,
   Clock,
+  Download,
   Headphones,
   ListPlus,
   MessageSquare,
@@ -63,6 +64,7 @@ interface WatchDetailsPanelProps {
   onEnterMiniPlayer: () => void;
   onSeekTo: (sec: number) => void;
   onCopyTimestampLink: () => void;
+  onOpenDownload: () => void;
   onAddNote: (text: string) => void;
   onRemoveNote: (noteId: string) => void;
 }
@@ -100,6 +102,7 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   onEnterMiniPlayer,
   onSeekTo,
   onCopyTimestampLink,
+  onOpenDownload,
   onAddNote,
   onRemoveNote,
 }) => {
@@ -220,6 +223,15 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
           >
             <Share2 className="w-4 h-4" />
             <span>Bagikan</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenDownload}
+            className="h-10 px-3.5 rounded-full bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-[13px] font-medium text-[#F4F4F5] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4 text-[var(--primary)]" />
+            <span>Unduh</span>
           </button>
 
           <div ref={saveMenuRef} className="relative shrink-0">
