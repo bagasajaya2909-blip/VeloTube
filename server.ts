@@ -8,7 +8,7 @@ import yts from 'yt-search';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const CHANNEL_ID_RE = /^UC[a-zA-Z0-9_-]{22}$/;
@@ -44,7 +44,9 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+const MAX_CACHE_ENTRIES = 400;
 const cache = new Map<string, CacheEntry<unknown>>();
+const inFlight = new Map<string, Promise<unknown>>();
 
 function getCached<T>(key: string): T | null {
   const entry = cache.get(key);
@@ -53,15 +55,53 @@ function getCached<T>(key: string): T | null {
     cache.delete(key);
     return null;
   }
+  // Refresh LRU recency
+  cache.delete(key);
+  cache.set(key, entry);
   return entry.value as T;
 }
 
 function setCached<T>(key: string, value: T, ttlMs: number): void {
-  if (cache.size > 400) {
-    const firstKey = cache.keys().next().value;
-    if (firstKey) cache.delete(firstKey);
+  const now = Date.now();
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    for (const [k, v] of cache.entries()) {
+      if (now > v.expiresAt) cache.delete(k);
+    }
+    while (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (!oldestKey) break;
+      cache.delete(oldestKey);
+    }
   }
-  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  cache.delete(key);
+  cache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+async function getOrComputeCached<T>(
+  key: string,
+  ttlMs: number,
+  compute: () => Promise<T>,
+  shouldCache: (val: T) => boolean = () => true
+): Promise<T> {
+  const hit = getCached<T>(key);
+  if (hit !== null) return hit;
+
+  const pending = inFlight.get(key) as Promise<T> | undefined;
+  if (pending) return pending;
+
+  const task = compute()
+    .then((result) => {
+      if (shouldCache(result)) {
+        setCached(key, result, ttlMs);
+      }
+      return result;
+    })
+    .finally(() => {
+      inFlight.delete(key);
+    });
+
+  inFlight.set(key, task);
+  return task;
 }
 
 export interface NormalizedVideo {
@@ -76,11 +116,12 @@ export interface NormalizedVideo {
   views: number;
   viewsLabel: string;
   publishedLabel: string;
+  publishedAtMs?: number;
   description: string;
   isShort: boolean;
 }
 
-function formatViews(views: number): string {
+export function formatViews(views: number): string {
   if (!Number.isFinite(views) || views <= 0) return '';
   if (views >= 1_000_000_000) return `${(views / 1_000_000_000).toFixed(1)}M`;
   if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1)} jt`;
@@ -88,7 +129,7 @@ function formatViews(views: number): string {
   return String(views);
 }
 
-function formatDuration(sec: number): string {
+export function formatDuration(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '0:00';
   const total = Math.floor(sec);
   const h = Math.floor(total / 3600);
@@ -144,7 +185,7 @@ function normalizeYtsVideo(v: Record<string, unknown>): NormalizedVideo | null {
   };
 }
 
-function parseChaptersFromDescription(description: string): Array<{ timeSec: number; label: string; timestamp: string }> {
+export function parseChaptersFromDescription(description: string): Array<{ timeSec: number; label: string; timestamp: string }> {
   if (!description) return [];
   const chapters: Array<{ timeSec: number; label: string; timestamp: string }> = [];
   const lines = description.split(/\r?\n/);
@@ -171,12 +212,51 @@ function parseChaptersFromDescription(description: string): Array<{ timeSec: num
   return chapters;
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 4500, headers: Record<string, string> = {}): Promise<Response> {
+export function validateYouTubeUrl(raw: string): { ok: true; url: URL } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`);
+  } catch {
+    return { ok: false, error: 'Format tautan tidak valid.' };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Protokol tautan tidak didukung.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Tautan dengan kredensial tidak diizinkan.' };
+  }
+  if (parsed.port !== '') {
+    return { ok: false, error: 'Port kustom tidak diizinkan pada tautan YouTube.' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_YT_HOSTS.has(host)) {
+    return { ok: false, error: 'Hanya tautan resmi YouTube (youtube.com / youtu.be) yang diizinkan.' };
+  }
+
+  // Upgrade to HTTPS for all outbound fetches
+  parsed.protocol = 'https:';
+  return { ok: true, url: parsed };
+}
+
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 4500,
+  headers: Record<string, string> = {},
+  init: { redirect?: RequestRedirect; signal?: AbortSignal } = {}
+): Promise<Response> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (init.signal) {
+    if (init.signal.aborted) controller.abort();
+    else init.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, {
       signal: controller.signal,
+      redirect: init.redirect ?? 'follow',
       headers: {
         'User-Agent': 'VeloTube/1.0 (+https://velotube.app)',
         Accept: 'application/json, text/xml, */*',
@@ -185,6 +265,68 @@ async function fetchWithTimeout(url: string, timeoutMs = 4500, headers: Record<s
     });
   } finally {
     clearTimeout(timer);
+    if (init.signal) {
+      init.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+async function readTextWithLimit(res: Response, maxBytes = 1_500_000): Promise<string> {
+  const contentLength = Number(res.headers.get('content-length') || 0);
+  if (contentLength > maxBytes) {
+    throw new Error('Response payload too large');
+  }
+  if (!res.body) {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let result = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        result += decoder.decode(value.subarray(0, Math.max(0, maxBytes - (totalBytes - value.byteLength))), {
+          stream: false,
+        });
+        break;
+      }
+      result += decoder.decode(value, { stream: true });
+    }
+    result += decoder.decode();
+    return result;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function fetchFirstPipedJson<T>(
+  pathSuffix: string,
+  timeoutMs = 2600,
+  isValid: (data: T) => boolean = () => true
+): Promise<T | null> {
+  const controllers = PIPED_INSTANCES.map(() => new AbortController());
+  try {
+    const winner = await Promise.any(
+      PIPED_INSTANCES.map(async (base, idx) => {
+        const res = await fetchWithTimeout(`${base}${pathSuffix}`, timeoutMs, {}, { signal: controllers[idx].signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as T;
+        if (!isValid(data)) throw new Error('Invalid Piped payload');
+        return { data, idx };
+      })
+    );
+    controllers.forEach((ctrl, idx) => {
+      if (idx !== winner.idx) ctrl.abort();
+    });
+    return winner.data;
+  } catch {
+    controllers.forEach((ctrl) => ctrl.abort());
+    return null;
   }
 }
 
@@ -203,132 +345,148 @@ interface CleanStreamPayload {
 
 async function resolveCleanStream(videoId: string): Promise<CleanStreamPayload> {
   const cacheKey = `cleanstream:${videoId}`;
-  const cached = getCached<CleanStreamPayload>(cacheKey);
-  if (cached) return cached;
+  return getOrComputeCached<CleanStreamPayload>(
+    cacheKey,
+    1000 * 60 * 5,
+    async () => {
+      const data = await fetchFirstPipedJson<Record<string, unknown>>(
+        `/streams/${videoId}`,
+        2800,
+        (d) => Boolean(d && typeof d === 'object' && (Array.isArray(d.videoStreams) || typeof d.hls === 'string'))
+      );
 
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const res = await fetchWithTimeout(`${base}/streams/${videoId}`, 2600);
-      if (!res.ok) continue;
-      const data = (await res.json()) as Record<string, unknown>;
-      const videoStreams = Array.isArray(data.videoStreams) ? (data.videoStreams as Array<Record<string, unknown>>) : [];
-      const audioStreams = Array.isArray(data.audioStreams) ? (data.audioStreams as Array<Record<string, unknown>>) : [];
-      const rawSubtitles = Array.isArray(data.subtitles) ? (data.subtitles as Array<Record<string, unknown>>) : [];
+      if (data) {
+        const videoStreams = Array.isArray(data.videoStreams) ? (data.videoStreams as Array<Record<string, unknown>>) : [];
+        const audioStreams = Array.isArray(data.audioStreams) ? (data.audioStreams as Array<Record<string, unknown>>) : [];
+        const rawSubtitles = Array.isArray(data.subtitles) ? (data.subtitles as Array<Record<string, unknown>>) : [];
 
-      const progressive = videoStreams
-        .filter((s) => s.videoOnly === false && typeof s.url === 'string' && String(s.mimeType || '').includes('mp4'))
-        .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+        const progressive = videoStreams
+          .filter((s) => s.videoOnly === false && typeof s.url === 'string' && String(s.mimeType || '').includes('mp4'))
+          .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
 
-      const seenHeights = new Set<number>();
-      const qualities: Array<{ label: string; height: number; url: string }> = [];
-      for (const s of progressive) {
-        const height = Number(s.height) || 0;
-        const url = String(s.url || '');
-        if (!url.startsWith('https://') || height <= 0 || seenHeights.has(height)) continue;
-        seenHeights.add(height);
-        qualities.push({
-          label: String(s.quality || `${height}p`),
-          height,
-          url,
-        });
+        const seenHeights = new Set<number>();
+        const qualities: Array<{ label: string; height: number; url: string }> = [];
+        for (const s of progressive) {
+          const height = Number(s.height) || 0;
+          const url = String(s.url || '');
+          if (!url.startsWith('https://') || height <= 0 || seenHeights.has(height)) continue;
+          seenHeights.add(height);
+          qualities.push({
+            label: String(s.quality || `${height}p`),
+            height,
+            url,
+          });
+        }
+
+        const subtitles: Array<{ code: string; name: string; url: string }> = [];
+        for (const sub of rawSubtitles) {
+          const url = String(sub.url || '');
+          if (!url.startsWith('https://')) continue;
+          subtitles.push({
+            code: String(sub.code || 'id').slice(0, 12),
+            name: String(sub.name || sub.code || 'Subtitle').slice(0, 40),
+            url,
+          });
+          if (subtitles.length >= 8) break;
+        }
+
+        const bestAudio = audioStreams
+          .filter((s) => typeof s.url === 'string' && String(s.mimeType || '').includes('mp4'))
+          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+
+        const hlsUrl = typeof data.hls === 'string' && data.hls.startsWith('https://') ? data.hls : null;
+        const streamUrl = qualities[0]?.url || null;
+        const audioUrl =
+          bestAudio[0] && typeof bestAudio[0].url === 'string' && bestAudio[0].url.startsWith('https://')
+            ? bestAudio[0].url
+            : null;
+
+        const rawRelated = Array.isArray(data.relatedStreams) ? (data.relatedStreams as Array<Record<string, unknown>>) : [];
+        const relatedStreams: NormalizedVideo[] = [];
+        for (const item of rawRelated) {
+          const u = String(item.url || '');
+          const match = u.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+          if (!match) continue;
+          const vid = match[1];
+          const dur = typeof item.duration === 'number' ? item.duration : 0;
+          const views = typeof item.views === 'number' ? item.views : 0;
+          const isShort = Boolean(item.isShort) || (dur > 0 && dur <= 61);
+          relatedStreams.push({
+            videoId: vid,
+            title: String(item.title || ''),
+            channelName: String(item.uploaderName || 'YouTube'),
+            channelId: extractChannelIdFromUrl(String(item.uploaderUrl || '')),
+            channelUrl: item.uploaderUrl ? `https://www.youtube.com${String(item.uploaderUrl)}` : '',
+            thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            durationSec: dur,
+            durationLabel: formatDuration(dur),
+            views,
+            viewsLabel: views > 0 ? `${formatViews(views)} ditonton` : '',
+            publishedLabel: String(item.uploadedDate || ''),
+            description: '',
+            isShort,
+          });
+        }
+
+        const subCountNum = typeof data.uploaderSubscriberCount === 'number' ? data.uploaderSubscriberCount : 0;
+        const rawDesc = typeof data.description === 'string' ? data.description : null;
+        return {
+          streamUrl,
+          audioUrl,
+          hlsUrl,
+          qualities,
+          subtitles,
+          source: streamUrl ? 'piped' : 'nocookie',
+          channelAvatar: typeof data.uploaderAvatar === 'string' && data.uploaderAvatar.startsWith('https://')
+            ? data.uploaderAvatar
+            : null,
+          subscriberCount: subCountNum > 0 ? `${formatViews(subCountNum)} subscriber` : null,
+          fullDescription: rawDesc
+            ? decodeXmlEntities(rawDesc.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')).trim()
+            : null,
+          relatedStreams: relatedStreams.slice(0, 16),
+        };
       }
 
-      const subtitles: Array<{ code: string; name: string; url: string }> = [];
-      for (const sub of rawSubtitles) {
-        const url = String(sub.url || '');
-        if (!url.startsWith('https://')) continue;
-        subtitles.push({
-          code: String(sub.code || 'id').slice(0, 12),
-          name: String(sub.name || sub.code || 'Subtitle').slice(0, 40),
-          url,
-        });
-        if (subtitles.length >= 8) break;
-      }
-
-      const bestAudio = audioStreams
-        .filter((s) => typeof s.url === 'string' && String(s.mimeType || '').includes('mp4'))
-        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
-
-      const hlsUrl = typeof data.hls === 'string' && data.hls.startsWith('https://') ? data.hls : null;
-      const streamUrl = qualities[0]?.url || null;
-      const audioUrl =
-        bestAudio[0] && typeof bestAudio[0].url === 'string' && bestAudio[0].url.startsWith('https://')
-          ? bestAudio[0].url
-          : null;
-
-      const rawRelated = Array.isArray(data.relatedStreams) ? (data.relatedStreams as Array<Record<string, unknown>>) : [];
-      const relatedStreams: NormalizedVideo[] = [];
-      for (const item of rawRelated) {
-        const u = String(item.url || '');
-        const match = u.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-        if (!match) continue;
-        const vid = match[1];
-        const dur = typeof item.duration === 'number' ? item.duration : 0;
-        const views = typeof item.views === 'number' ? item.views : 0;
-        const isShort = Boolean(item.isShort) || (dur > 0 && dur <= 61);
-        relatedStreams.push({
-          videoId: vid,
-          title: String(item.title || ''),
-          channelName: String(item.uploaderName || 'YouTube'),
-          channelId: extractChannelIdFromUrl(String(item.uploaderUrl || '')),
-          channelUrl: item.uploaderUrl ? `https://www.youtube.com${String(item.uploaderUrl)}` : '',
-          thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-          durationSec: dur,
-          durationLabel: formatDuration(dur),
-          views,
-          viewsLabel: views > 0 ? `${formatViews(views)} ditonton` : '',
-          publishedLabel: String(item.uploadedDate || ''),
-          description: '',
-          isShort,
-        });
-      }
-
-      const subCountNum = typeof data.uploaderSubscriberCount === 'number' ? data.uploaderSubscriberCount : 0;
-      const result: CleanStreamPayload = {
-        streamUrl,
-        audioUrl,
-        hlsUrl,
-        qualities,
-        subtitles,
-        source: streamUrl ? 'piped' : 'nocookie',
-        channelAvatar: typeof data.uploaderAvatar === 'string' ? data.uploaderAvatar : null,
-        subscriberCount: subCountNum > 0 ? `${formatViews(subCountNum)} subscriber` : null,
-        fullDescription: typeof data.description === 'string' ? data.description.replace(/<[^>]+>/g, ' ').trim() : null,
-        relatedStreams: relatedStreams.slice(0, 16),
+      const fallback: CleanStreamPayload = {
+        streamUrl: null,
+        audioUrl: null,
+        hlsUrl: null,
+        qualities: [],
+        subtitles: [],
+        source: 'nocookie',
+        channelAvatar: null,
+        subscriberCount: null,
+        fullDescription: null,
+        relatedStreams: [],
       };
-      setCached(cacheKey, result, 1000 * 60 * 5);
-      return result;
-    } catch {
-      // Move seamlessly to next mirror or fallback
-    }
-  }
-
-  const fallback: CleanStreamPayload = {
-    streamUrl: null,
-    audioUrl: null,
-    hlsUrl: null,
-    qualities: [],
-    subtitles: [],
-    source: 'nocookie',
-    channelAvatar: null,
-    subscriberCount: null,
-    fullDescription: null,
-    relatedStreams: [],
-  };
-  setCached(cacheKey, fallback, 1000 * 60 * 2);
-  return fallback;
+      // Cache negative fallback for a shorter TTL (2m)
+      setCached(cacheKey, fallback, 1000 * 60 * 2);
+      return fallback;
+    },
+    (res) => res.source === 'piped'
+  );
 }
 
-function decodeXmlEntities(text: string): string {
+export function decodeXmlEntities(text: string): string {
   return text
-    .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&nbsp;/g, ' ')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&amp;/g, '&');
 }
 
-function parseYouTubeAtomFeed(xml: string, channelId: string): NormalizedVideo[] {
+export function parseYouTubeAtomFeed(xml: string, channelId: string): NormalizedVideo[] {
   const entries = xml.split('<entry>').slice(1);
   const channelTitleMatch = xml.match(/<title>([^<]+)<\/title>/);
   const fallbackChannelName = channelTitleMatch ? decodeXmlEntities(channelTitleMatch[1]) : 'Channel';
@@ -347,11 +505,16 @@ function parseYouTubeAtomFeed(xml: string, channelId: string): NormalizedVideo[]
     const views = viewsMatch ? parseInt(viewsMatch[1], 10) : 0;
     const publishedIso = publishedMatch ? publishedMatch[1] : '';
     let publishedLabel = '';
+    let publishedAtMs = 0;
     if (publishedIso) {
-      const diffHours = Math.max(1, Math.floor((Date.now() - Date.parse(publishedIso)) / 3_600_000));
-      if (diffHours < 24) publishedLabel = `${diffHours} jam lalu`;
-      else if (diffHours < 24 * 30) publishedLabel = `${Math.floor(diffHours / 24)} hari lalu`;
-      else publishedLabel = `${Math.floor(diffHours / (24 * 30))} bulan lalu`;
+      const parsedTs = Date.parse(publishedIso);
+      if (Number.isFinite(parsedTs)) {
+        publishedAtMs = parsedTs;
+        const diffHours = Math.max(1, Math.floor((Date.now() - parsedTs) / 3_600_000));
+        if (diffHours < 24) publishedLabel = `${diffHours} jam lalu`;
+        else if (diffHours < 24 * 30) publishedLabel = `${Math.floor(diffHours / 24)} hari lalu`;
+        else publishedLabel = `${Math.floor(diffHours / (24 * 30))} bulan lalu`;
+      }
     }
 
     videos.push({
@@ -366,6 +529,7 @@ function parseYouTubeAtomFeed(xml: string, channelId: string): NormalizedVideo[]
       views,
       viewsLabel: views > 0 ? `${formatViews(views)} ditonton` : '',
       publishedLabel,
+      publishedAtMs,
       description: descMatch ? decodeXmlEntities(descMatch[1]).slice(0, 600) : '',
       isShort: /#shorts\b/i.test(title),
     });
@@ -378,13 +542,36 @@ async function resolveChannelIdFromHandleOrUrl(ytUrl: URL): Promise<{ channelId:
   if (pathMatch) {
     return { channelId: pathMatch[1], channelName: '' };
   }
-  // Safely fetch only allowlisted youtube.com channel URL to extract canonical channelId
+  // Safely fetch only allowlisted youtube.com channel URL with manual redirect validation & byte limit
   try {
-    const res = await fetchWithTimeout(ytUrl.toString(), 4500, {
-      'Accept-Language': 'en-US,en;q=0.9',
-    });
-    if (!res.ok) return null;
-    const html = await res.text();
+    let currentUrl = ytUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      const attempt = await fetchWithTimeout(
+        currentUrl.toString(),
+        4500,
+        { 'Accept-Language': 'en-US,en;q=0.9' },
+        { redirect: 'manual' }
+      );
+      if (attempt.status >= 300 && attempt.status < 400) {
+        const loc = attempt.headers.get('location');
+        if (!loc) return null;
+        let nextParsed: URL;
+        try {
+          nextParsed = new URL(loc, currentUrl);
+        } catch {
+          return null;
+        }
+        const checked = validateYouTubeUrl(nextParsed.toString());
+        if (!checked.ok) return null;
+        currentUrl = checked.url;
+        continue;
+      }
+      res = attempt;
+      break;
+    }
+    if (!res || !res.ok) return null;
+    const html = await readTextWithLimit(res, 1_500_000);
     const idMatch =
       html.match(/"externalId":"(UC[a-zA-Z0-9_-]{22})"/) ||
       html.match(/channel_id=(UC[a-zA-Z0-9_-]{22})/) ||
@@ -400,9 +587,56 @@ async function resolveChannelIdFromHandleOrUrl(ytUrl: URL): Promise<{ channelId:
   }
 }
 
-async function createServer() {
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    if (buckets.size > 2000) {
+      for (const [k, v] of buckets.entries()) {
+        if (now > v.resetAt) buckets.delete(k);
+      }
+    }
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const entry = buckets.get(ip);
+    if (!entry || now > entry.resetAt) {
+      buckets.set(ip, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    if (entry.count >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({ error: 'Terlalu banyak permintaan. Coba lagi sebentar.' });
+    }
+    entry.count += 1;
+    return next();
+  };
+}
+
+export function createApp(): express.Express {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
+
+  // Baseline security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Health check endpoint (excluded from rate limiting)
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', uptimeSec: Math.floor(process.uptime()) });
+  });
+
+  // Rate limiting on YouTube proxy endpoints
+  const generalApiLimiter = createRateLimiter(120, 60_000);
+  const heavyApiLimiter = createRateLimiter(30, 60_000);
+  app.use('/api/youtube', generalApiLimiter);
+  app.use(['/api/youtube/feed', '/api/youtube/home', '/api/youtube/resolve'], heavyApiLimiter);
 
   // 1. Direct YouTube Search
   app.get('/api/youtube/search', async (req, res) => {
@@ -561,21 +795,12 @@ async function createServer() {
         return res.json({ type: 'video', videoId: raw });
       }
 
-      let parsed: URL;
-      try {
-        parsed = new URL(raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`);
-      } catch {
-        return res.status(400).json({ error: 'Format tautan tidak valid.' });
+      const validated = validateYouTubeUrl(raw);
+      if (!validated.ok) {
+        return res.status(400).json({ error: validated.error });
       }
-
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        return res.status(400).json({ error: 'Protokol tautan tidak didukung.' });
-      }
-
+      const parsed = validated.url;
       const host = parsed.hostname.toLowerCase();
-      if (!ALLOWED_YT_HOSTS.has(host)) {
-        return res.status(400).json({ error: 'Hanya tautan resmi YouTube (youtube.com / youtu.be) yang diizinkan.' });
-      }
 
       // Check youtu.be/<id>
       if (host === 'youtu.be' || host === 'www.youtu.be') {
@@ -622,7 +847,7 @@ async function createServer() {
             `https://www.youtube.com/feeds/videos.xml?channel_id=${resolved.channelId}`,
             4500
           ).catch(() => null);
-          const xml = feedRes && feedRes.ok ? await feedRes.text() : '';
+          const xml = feedRes && feedRes.ok ? await readTextWithLimit(feedRes, 1_000_000) : '';
           const videos = xml ? parseYouTubeAtomFeed(xml, resolved.channelId) : [];
           return res.json({
             type: 'channel',
@@ -644,47 +869,58 @@ async function createServer() {
     }
   });
 
-  // 4. Subscriptions RSS Feed Proxy
+  // 4. Subscriptions RSS Feed Proxy (chronologically sorted & deduplicated across all channels)
   app.get('/api/youtube/feed', async (req, res) => {
     try {
-      const rawIds = String(req.query.channelIds || '')
-        .split(',')
-        .map((id) => id.trim())
-        .filter((id) => CHANNEL_ID_RE.test(id))
-        .slice(0, 15);
+      const rawIds = Array.from(
+        new Set(
+          String(req.query.channelIds || '')
+            .split(',')
+            .map((id) => id.trim())
+            .filter((id) => CHANNEL_ID_RE.test(id))
+        )
+      ).slice(0, 15);
       const hideShorts = req.query.hideShorts === 'true';
 
       if (rawIds.length === 0) {
         return res.json({ videos: [] });
       }
 
-      const cacheKey = `feed:${rawIds.sort().join(',')}:${hideShorts}`;
-      const cached = getCached<{ videos: NormalizedVideo[] }>(cacheKey);
-      if (cached) return res.json(cached);
+      const cacheKey = `feed:${[...rawIds].sort().join(',')}:${hideShorts}`;
+      const payload = await getOrComputeCached<{ videos: NormalizedVideo[] }>(
+        cacheKey,
+        1000 * 60 * 3,
+        async () => {
+          const results = await Promise.all(
+            rawIds.map(async (channelId) => {
+              try {
+                const response = await fetchWithTimeout(
+                  `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+                  4000
+                );
+                if (!response.ok) return [];
+                const xml = await readTextWithLimit(response, 1_000_000);
+                return parseYouTubeAtomFeed(xml, channelId);
+              } catch {
+                return [];
+              }
+            })
+          );
 
-      const results = await Promise.all(
-        rawIds.map(async (channelId) => {
-          try {
-            const response = await fetchWithTimeout(
-              `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
-              4000
-            );
-            if (!response.ok) return [];
-            const xml = await response.text();
-            return parseYouTubeAtomFeed(xml, channelId);
-          } catch {
-            return [];
+          const seen = new Set<string>();
+          const merged: NormalizedVideo[] = [];
+          for (const v of results.flat()) {
+            if (seen.has(v.videoId)) continue;
+            if (hideShorts && v.isShort) continue;
+            seen.add(v.videoId);
+            merged.push(v);
           }
-        })
+
+          merged.sort((a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0));
+          return { videos: merged.slice(0, 36) };
+        }
       );
 
-      let merged = results.flat();
-      if (hideShorts) {
-        merged = merged.filter((v) => !v.isShort);
-      }
-
-      const payload = { videos: merged.slice(0, 36) };
-      setCached(cacheKey, payload, 1000 * 60 * 3);
       return res.json(payload);
     } catch (error) {
       console.error('RSS feed error:', error);
@@ -846,43 +1082,38 @@ async function createServer() {
       };
 
       const fetchPipedTrendingID = async (): Promise<NormalizedVideo[]> => {
-        for (const base of PIPED_INSTANCES) {
-          try {
-            const r = await fetchWithTimeout(`${base}/trending?region=ID`, 2400);
-            if (!r.ok) continue;
-            const arr = (await r.json()) as Array<Record<string, unknown>>;
-            if (!Array.isArray(arr) || arr.length === 0) continue;
-            const mapped: NormalizedVideo[] = [];
-            for (const item of arr) {
-              const u = String(item.url || '');
-              const match = u.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-              if (!match) continue;
-              const vid = match[1];
-              const dur = typeof item.duration === 'number' ? item.duration : 0;
-              const views = typeof item.views === 'number' ? item.views : 0;
-              const isShort = Boolean(item.isShort) || (dur > 0 && dur <= 61);
-              mapped.push({
-                videoId: vid,
-                title: String(item.title || 'Video'),
-                channelName: String(item.uploaderName || 'YouTube'),
-                channelId: extractChannelIdFromUrl(String(item.uploaderUrl || '')),
-                channelUrl: item.uploaderUrl ? `https://www.youtube.com${String(item.uploaderUrl)}` : '',
-                thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-                durationSec: dur,
-                durationLabel: formatDuration(dur),
-                views,
-                viewsLabel: views > 0 ? `${formatViews(views)} ditonton` : '',
-                publishedLabel: String(item.uploadedDate || ''),
-                description: '',
-                isShort,
-              });
-            }
-            if (mapped.length > 0) return mapped;
-          } catch {
-            // Try next instance
-          }
+        const arr = await fetchFirstPipedJson<Array<Record<string, unknown>>>(
+          '/trending?region=ID',
+          2400,
+          (d) => Array.isArray(d) && d.length > 0
+        );
+        if (!arr) return [];
+        const mapped: NormalizedVideo[] = [];
+        for (const item of arr) {
+          const u = String(item.url || '');
+          const match = u.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+          if (!match) continue;
+          const vid = match[1];
+          const dur = typeof item.duration === 'number' ? item.duration : 0;
+          const views = typeof item.views === 'number' ? item.views : 0;
+          const isShort = Boolean(item.isShort) || (dur > 0 && dur <= 61);
+          mapped.push({
+            videoId: vid,
+            title: String(item.title || 'Video'),
+            channelName: String(item.uploaderName || 'YouTube'),
+            channelId: extractChannelIdFromUrl(String(item.uploaderUrl || '')),
+            channelUrl: item.uploaderUrl ? `https://www.youtube.com${String(item.uploaderUrl)}` : '',
+            thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            durationSec: dur,
+            durationLabel: formatDuration(dur),
+            views,
+            viewsLabel: views > 0 ? `${formatViews(views)} ditonton` : '',
+            publishedLabel: String(item.uploadedDate || ''),
+            description: '',
+            isShort,
+          });
         }
-        return [];
+        return mapped;
       };
 
       const searchQueryVideos = async (qStr: string): Promise<NormalizedVideo[]> => {
@@ -897,55 +1128,63 @@ async function createServer() {
         }
       };
 
-      let combined: NormalizedVideo[] = [];
+      const payload = await getOrComputeCached<{ videos: NormalizedVideo[] }>(
+        cacheKey,
+        1000 * 60 * 3,
+        async () => {
+          let combined: NormalizedVideo[] = [];
 
-      if (category === 'all') {
-        const [trendingRes, topicRes, subsFeeds] = await Promise.all([
-          fetchPipedTrendingID().then((items) =>
-            items.length > 0 ? items : searchQueryVideos(categoryQueries.trending)
-          ),
-          searchQueryVideos(topic),
-          Promise.all(
-            channelIds.map(async (cid) => {
-              try {
-                const r = await fetchWithTimeout(`https://www.youtube.com/feeds/videos.xml?channel_id=${cid}`, 3000);
-                if (!r.ok) return [];
-                return parseYouTubeAtomFeed(await r.text(), cid).slice(0, 3);
-              } catch {
-                return [];
-              }
-            })
-          ),
-        ]);
+          if (category === 'all') {
+            const [trendingRes, topicRes, subsFeeds] = await Promise.all([
+              fetchPipedTrendingID().then((items) =>
+                items.length > 0 ? items : searchQueryVideos(categoryQueries.trending)
+              ),
+              searchQueryVideos(topic),
+              Promise.all(
+                channelIds.map(async (cid) => {
+                  try {
+                    const r = await fetchWithTimeout(`https://www.youtube.com/feeds/videos.xml?channel_id=${cid}`, 3000);
+                    if (!r.ok) return [];
+                    return parseYouTubeAtomFeed(await readTextWithLimit(r, 1_000_000), cid).slice(0, 3);
+                  } catch {
+                    return [];
+                  }
+                })
+              ),
+            ]);
 
-        const subVideos = subsFeeds.flat();
-        // Interleave Subscriptions + Profile Topic + Trending Indonesia for a rich YouTube-like Home feed
-        const maxLen = Math.max(trendingRes.length, topicRes.length, subVideos.length);
-        for (let i = 0; i < maxLen; i++) {
-          if (subVideos[i]) combined.push(subVideos[i]);
-          if (topicRes[i]) combined.push(topicRes[i]);
-          if (trendingRes[i]) combined.push(trendingRes[i]);
+            const subVideos = subsFeeds
+              .flat()
+              .sort((a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0));
+            // Interleave Subscriptions + Profile Topic + Trending Indonesia for a rich YouTube-like Home feed
+            const maxLen = Math.max(trendingRes.length, topicRes.length, subVideos.length);
+            for (let i = 0; i < maxLen; i++) {
+              if (subVideos[i]) combined.push(subVideos[i]);
+              if (topicRes[i]) combined.push(topicRes[i]);
+              if (trendingRes[i]) combined.push(trendingRes[i]);
+            }
+          } else if (category === 'trending') {
+            const pipedTrending = await fetchPipedTrendingID();
+            combined = pipedTrending.length > 0 ? pipedTrending : await searchQueryVideos(categoryQueries.trending);
+          } else {
+            const qStr = categoryQueries[category] || topic;
+            combined = await searchQueryVideos(qStr);
+          }
+
+          const seen = new Set<string>();
+          const deduped: NormalizedVideo[] = [];
+          for (const v of combined) {
+            if (seen.has(v.videoId)) continue;
+            if (hideShorts && v.isShort) continue;
+            seen.add(v.videoId);
+            deduped.push(v);
+            if (deduped.length >= 28) break;
+          }
+
+          return { videos: deduped };
         }
-      } else if (category === 'trending') {
-        const pipedTrending = await fetchPipedTrendingID();
-        combined = pipedTrending.length > 0 ? pipedTrending : await searchQueryVideos(categoryQueries.trending);
-      } else {
-        const qStr = categoryQueries[category] || topic;
-        combined = await searchQueryVideos(qStr);
-      }
+      );
 
-      const seen = new Set<string>();
-      const deduped: NormalizedVideo[] = [];
-      for (const v of combined) {
-        if (seen.has(v.videoId)) continue;
-        if (hideShorts && v.isShort) continue;
-        seen.add(v.videoId);
-        deduped.push(v);
-        if (deduped.length >= 28) break;
-      }
-
-      const payload = { videos: deduped };
-      setCached(cacheKey, payload, 1000 * 60 * 3);
       return res.json(payload);
     } catch (error) {
       console.error('Home feed error:', error);
@@ -953,7 +1192,7 @@ async function createServer() {
     }
   });
 
-  // 9. Live Public YouTube Comments Proxy (Safe plain-text stripped)
+  // 9. Live Public YouTube Comments Proxy (Safe plain-text stripped, parallel Piped mirror race)
   app.get('/api/youtube/comments/:id', async (req, res) => {
     try {
       const videoId = String(req.params.id || '').trim();
@@ -962,41 +1201,58 @@ async function createServer() {
       }
 
       const cacheKey = `comments:${videoId}`;
-      const cached = getCached<{ comments: unknown[]; available: boolean }>(cacheKey);
-      if (cached) return res.json(cached);
+      const payload = await getOrComputeCached<{ comments: unknown[]; available: boolean }>(
+        cacheKey,
+        1000 * 60 * 5,
+        async () => {
+          const data = await fetchFirstPipedJson<{ comments?: Array<Record<string, unknown>> }>(
+            `/comments/${videoId}`,
+            3200,
+            (d) => Boolean(d && typeof d === 'object' && Array.isArray(d.comments))
+          );
+          if (data && Array.isArray(data.comments)) {
+            const comments = data.comments
+              .slice(0, 30)
+              .map((c, idx) => ({
+                id: String(c.commentId || `c-${idx}`),
+                author: String(c.author || 'YouTube User').slice(0, 80),
+                avatar: typeof c.thumbnail === 'string' && c.thumbnail.startsWith('https://') ? c.thumbnail : '',
+                text: decodeXmlEntities(
+                  String(c.commentText || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')
+                )
+                  .trim()
+                  .slice(0, 800),
+                likes: Number(c.likeCount || 0),
+                published: String(c.commentedTime || ''),
+                verified: Boolean(c.verified),
+                pinned: Boolean(c.pinned),
+              }))
+              .filter((c) => c.text.length > 0);
+            return { comments, available: true };
+          }
+          const empty = { comments: [], available: false };
+          setCached(cacheKey, empty, 1000 * 60 * 2);
+          return empty;
+        },
+        (p) => p.available
+      );
 
-      for (const base of PIPED_INSTANCES) {
-        try {
-          const r = await fetchWithTimeout(`${base}/comments/${videoId}`, 3200);
-          if (!r.ok) continue;
-          const data = (await r.json()) as { comments?: Array<Record<string, unknown>> };
-          const raw = Array.isArray(data.comments) ? data.comments : [];
-          const comments = raw.slice(0, 30).map((c, idx) => ({
-            id: String(c.commentId || `c-${idx}`),
-            author: String(c.author || 'YouTube User').slice(0, 80),
-            avatar: typeof c.thumbnail === 'string' && c.thumbnail.startsWith('https://') ? c.thumbnail : '',
-            text: decodeXmlEntities(String(c.commentText || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')).trim().slice(0, 800),
-            likes: Number(c.likeCount || 0),
-            published: String(c.commentedTime || ''),
-            verified: Boolean(c.verified),
-            pinned: Boolean(c.pinned),
-          })).filter((c) => c.text.length > 0);
-
-          const payload = { comments, available: true };
-          setCached(cacheKey, payload, 1000 * 60 * 5);
-          return res.json(payload);
-        } catch {
-          // Try next mirror
-        }
-      }
-
-      const empty = { comments: [], available: false };
-      setCached(cacheKey, empty, 1000 * 60 * 2);
-      return res.json(empty);
+      return res.json(payload);
     } catch {
       return res.json({ comments: [], available: false });
     }
   });
+
+  // Return JSON 404 for unknown API routes instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApp();
 
   // Mount Vite dev server in development or serve built dist/ in production
   if (process.env.NODE_ENV !== 'production') {
@@ -1024,7 +1280,9 @@ async function createServer() {
   });
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start VeloTube server:', err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer().catch((err) => {
+    console.error('Failed to start VeloTube server:', err);
+    process.exit(1);
+  });
+}

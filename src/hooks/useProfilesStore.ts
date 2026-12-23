@@ -14,7 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { ACCENT_THEMES } from '../lib/assets';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, googleProvider, OperationType, reportFirestoreError } from '../lib/firebase';
 import type {
   AccentKey,
   AvatarKey,
@@ -220,9 +220,117 @@ function loadLocalState(): PersistedLocalState {
   };
 }
 
+const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   return cleaned || `id-${Date.now()}`;
+}
+
+function sanitizeSafeUrl(raw: unknown, maxLen = 300): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, maxLen);
+  if (!trimmed) return '';
+  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
+}
+
+function sanitizeSubscription(raw: unknown): ChannelSubscription | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const name = String(r.name || '').trim().slice(0, 120);
+  if (!name) return null;
+  const channelId = sanitizeId(String(r.channelId || `ch-${name.toLowerCase().replace(/\s+/g, '-')}`));
+  return {
+    channelId,
+    name,
+    url: sanitizeSafeUrl(r.url, 300),
+    thumbnail: sanitizeSafeUrl(r.thumbnail, 300),
+    subscribedAtMs: typeof r.subscribedAtMs === 'number' && Number.isFinite(r.subscribedAtMs) ? r.subscribedAtMs : undefined,
+  };
+}
+
+function sanitizePlaylist(raw: unknown, idx: number): ProfilePlaylist | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const name = String(r.name || '').trim().slice(0, 80);
+  if (!name) return null;
+  const rawItems = Array.isArray(r.items) ? r.items : [];
+  const items: CompactPlaylistVideo[] = [];
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const it = item as Record<string, unknown>;
+    const videoId = String(it.videoId || '').trim();
+    if (!VIDEO_ID_RE.test(videoId)) continue;
+    items.push({
+      videoId,
+      title: String(it.title || 'YouTube Video').trim().slice(0, 160) || 'YouTube Video',
+      channelName: String(it.channelName || 'YouTube').trim().slice(0, 80) || 'YouTube',
+      channelId: String(it.channelId || '').slice(0, 64),
+      thumbnail: sanitizeSafeUrl(it.thumbnail, 240) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      durationSec: Math.max(0, Math.min(86400, Number(it.durationSec || 0))),
+      durationLabel: String(it.durationLabel || '').slice(0, 16),
+    });
+    if (items.length >= 100) break;
+  }
+  return {
+    id: sanitizeId(String(r.id || `pl-${Date.now()}-${idx}`)),
+    name,
+    isWatchLater: Boolean(r.isWatchLater),
+    items,
+  };
+}
+
+function sanitizeHistoryEntry(raw: unknown): WatchHistoryEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const videoId = String(r.videoId || '').trim();
+  if (!VIDEO_ID_RE.test(videoId)) return null;
+  const rawNotes = Array.isArray(r.notes) ? r.notes : [];
+  const notes: TimestampNote[] = [];
+  for (const n of rawNotes) {
+    if (!n || typeof n !== 'object') continue;
+    const nr = n as Record<string, unknown>;
+    const text = String(nr.text || '').trim().slice(0, 140);
+    if (!text) continue;
+    notes.push({
+      id: sanitizeId(String(nr.id || `n-${Date.now()}-${notes.length}`)),
+      timeSec: Math.max(0, Math.min(86400, Math.floor(Number(nr.timeSec || 0)))),
+      text,
+    });
+    if (notes.length >= 20) break;
+  }
+  return {
+    videoId,
+    title: String(r.title || 'YouTube Video').trim().slice(0, 200) || 'YouTube Video',
+    channelName: String(r.channelName || 'YouTube').trim().slice(0, 120) || 'YouTube',
+    channelId: String(r.channelId || '').slice(0, 64),
+    thumbnail: sanitizeSafeUrl(r.thumbnail, 300) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    durationSec: Math.max(0, Math.min(86400, Math.floor(Number(r.durationSec || 0)))),
+    lastPositionSec: Math.max(0, Math.min(86400, Math.floor(Number(r.lastPositionSec || 0)))),
+    notes,
+    updatedAtMs: typeof r.updatedAtMs === 'number' && Number.isFinite(r.updatedAtMs) ? r.updatedAtMs : Date.now(),
+  };
+}
+
+function getNextShortcutIndex(profiles: YouTubeProfile[]): number {
+  const used = new Set(profiles.map((p) => p.shortcutIndex));
+  for (let i = 1; i <= 20; i++) {
+    if (!used.has(i)) return i;
+  }
+  return Math.min(20, profiles.length + 1);
+}
+
+function createInitialLocalState(): PersistedLocalState {
+  const buckets: Record<string, ProfileDataBucket> = {};
+  for (const p of DEFAULT_PROFILES) {
+    buckets[p.id] = createDefaultBucket();
+  }
+  return {
+    activeProfileId: DEFAULT_PROFILES[0].id,
+    compactRail: false,
+    profiles: DEFAULT_PROFILES,
+    buckets,
+  };
 }
 
 export function useProfilesStore(onNotify?: (msg: string) => void) {
@@ -230,7 +338,28 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingExtPatchesRef = useRef<Record<string, Partial<ProfileExtensions>>>({});
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  const clearAllDebounceTimers = useCallback(() => {
+    for (const key of Object.keys(debounceTimers.current)) {
+      clearTimeout(debounceTimers.current[key]);
+      delete debounceTimers.current[key];
+    }
+    pendingExtPatchesRef.current = {};
+  }, []);
+
+  // Clear pending debounce timers on unmount
+  useEffect(() => {
+    return () => {
+      clearAllDebounceTimers();
+    };
+  }, [clearAllDebounceTimers]);
 
   // Persist local cache whenever state updates
   useEffect(() => {
@@ -256,72 +385,172 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     document.documentElement.style.setProperty('--primary-hover', theme.hoverHex);
   }, [activeProfile.accentColor]);
 
-  // Load bucket subcollections for active profile from Firestore when signed in
-  const loadCloudBucket = useCallback(async (uid: string, profileId: string) => {
-    const subsPath = `users/${uid}/profiles/${profileId}/subscriptions`;
-    const plPath = `users/${uid}/profiles/${profileId}/playlists`;
-    const histPath = `users/${uid}/profiles/${profileId}/history`;
+  const notifySyncError = useCallback((error: unknown, op: OperationType, path: string | null) => {
+    const msg = reportFirestoreError(error, op, path);
+    onNotifyRef.current?.(msg);
+  }, []);
 
-    try {
-      const [subsSnap, plSnap, histSnap] = await Promise.all([
-        getDocs(query(collection(db, subsPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(50))),
-        getDocs(query(collection(db, plPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(30))),
-        getDocs(query(collection(db, histPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(40))),
-      ]);
+  const upsertUserSettings = useCallback(
+    async (uid: string, patch: { activeProfileId?: string; compactRail?: boolean }) => {
+      const userRef = doc(db, 'users', uid);
+      try {
+        await updateDoc(userRef, {
+          ...patch,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        try {
+          await setDoc(userRef, {
+            ownerId: uid,
+            activeProfileId: sanitizeId(patch.activeProfileId || stateRef.current.activeProfileId),
+            compactRail: patch.compactRail ?? stateRef.current.compactRail,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          notifySyncError(err, OperationType.WRITE, `users/${uid}`);
+        }
+      }
+    },
+    [notifySyncError]
+  );
 
-      const subscriptions: ChannelSubscription[] = subsSnap.docs.map((d) => {
-        const data = d.data();
-        return {
-          channelId: String(data.channelId || d.id),
-          name: String(data.name || ''),
-          url: String(data.url || ''),
-          thumbnail: String(data.thumbnail || ''),
-        };
-      });
+  const syncBucketToCloud = useCallback(
+    async (uid: string, profileId: string, bucket: ProfileDataBucket | undefined) => {
+      if (!bucket) return;
+      const tasks: Array<Promise<unknown>> = [];
 
-      const playlists: ProfilePlaylist[] = plSnap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          name: String(data.name || 'Playlist'),
-          isWatchLater: Boolean(data.isWatchLater),
-          items: Array.isArray(data.items) ? (data.items as CompactPlaylistVideo[]) : [],
-        };
-      });
-
-      if (!playlists.some((pl) => pl.isWatchLater)) {
-        playlists.unshift({ id: 'watch-later', name: 'Tonton Nanti', isWatchLater: true, items: [] });
+      for (const sub of bucket.subscriptions.slice(0, 50)) {
+        const cid = sanitizeId(sub.channelId);
+        tasks.push(
+          setDoc(doc(db, `users/${uid}/profiles/${profileId}/subscriptions`, cid), {
+            ownerId: uid,
+            profileId,
+            channelId: cid,
+            name: (sub.name || 'Channel').slice(0, 120),
+            url: sub.url.slice(0, 300),
+            thumbnail: sub.thumbnail.slice(0, 300),
+            subscribedAt: serverTimestamp(),
+          }).catch(() => {})
+        );
       }
 
-      const history: WatchHistoryEntry[] = histSnap.docs
-        .map((d) => {
-          const data = d.data();
-          const ts = data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now();
-          return {
-            videoId: String(data.videoId || d.id),
-            title: String(data.title || ''),
-            channelName: String(data.channelName || ''),
-            channelId: String(data.channelId || ''),
-            thumbnail: String(data.thumbnail || ''),
-            durationSec: Number(data.durationSec || 0),
-            lastPositionSec: Number(data.lastPositionSec || 0),
-            notes: Array.isArray(data.notes) ? (data.notes as TimestampNote[]) : [],
-            updatedAtMs: ts,
-          };
-        })
-        .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      for (const pl of bucket.playlists.slice(0, 30)) {
+        if (pl.isWatchLater && pl.items.length === 0) continue;
+        const plId = sanitizeId(pl.id);
+        const plRef = doc(db, `users/${uid}/profiles/${profileId}/playlists`, plId);
+        tasks.push(
+          getDoc(plRef)
+            .then((snap) =>
+              snap.exists()
+                ? updateDoc(plRef, { items: pl.items.slice(0, 100), updatedAt: serverTimestamp() })
+                : setDoc(plRef, {
+                    ownerId: uid,
+                    profileId,
+                    name: (pl.name || 'Playlist').slice(0, 80),
+                    isWatchLater: pl.isWatchLater,
+                    items: pl.items.slice(0, 100),
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  })
+            )
+            .catch(() => {})
+        );
+      }
 
-      setState((prev) => ({
-        ...prev,
-        buckets: {
-          ...prev.buckets,
-          [profileId]: { subscriptions, playlists, history },
-        },
-      }));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, subsPath);
-    }
-  }, []);
+      for (const h of bucket.history.slice(0, 40)) {
+        if (!VIDEO_ID_RE.test(h.videoId)) continue;
+        const hRef = doc(db, `users/${uid}/profiles/${profileId}/history`, h.videoId);
+        tasks.push(
+          setDoc(hRef, {
+            ownerId: uid,
+            profileId,
+            videoId: h.videoId,
+            title: (h.title || 'YouTube Video').slice(0, 200),
+            channelName: (h.channelName || 'YouTube').slice(0, 120),
+            channelId: h.channelId.slice(0, 64),
+            thumbnail: h.thumbnail.slice(0, 300),
+            durationSec: Math.max(0, Math.min(86400, Math.floor(h.durationSec))),
+            lastPositionSec: Math.max(0, Math.min(86400, Math.floor(h.lastPositionSec))),
+            notes: h.notes.slice(0, 20),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {})
+        );
+      }
+
+      await Promise.all(tasks);
+    },
+    []
+  );
+
+  // Load bucket subcollections for active profile from Firestore when signed in
+  const loadCloudBucket = useCallback(
+    async (uid: string, profileId: string) => {
+      const subsPath = `users/${uid}/profiles/${profileId}/subscriptions`;
+      const plPath = `users/${uid}/profiles/${profileId}/playlists`;
+      const histPath = `users/${uid}/profiles/${profileId}/history`;
+
+      try {
+        const [subsSnap, plSnap, histSnap] = await Promise.all([
+          getDocs(query(collection(db, subsPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(50))),
+          getDocs(query(collection(db, plPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(30))),
+          getDocs(query(collection(db, histPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(40))),
+        ]);
+
+        const subscriptions: ChannelSubscription[] = subsSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            channelId: String(data.channelId || d.id),
+            name: String(data.name || ''),
+            url: String(data.url || ''),
+            thumbnail: String(data.thumbnail || ''),
+          };
+        });
+
+        const playlists: ProfilePlaylist[] = plSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            name: String(data.name || 'Playlist'),
+            isWatchLater: Boolean(data.isWatchLater),
+            items: Array.isArray(data.items) ? (data.items as CompactPlaylistVideo[]) : [],
+          };
+        });
+
+        if (!playlists.some((pl) => pl.isWatchLater)) {
+          playlists.unshift({ id: 'watch-later', name: 'Tonton Nanti', isWatchLater: true, items: [] });
+        }
+
+        const history: WatchHistoryEntry[] = histSnap.docs
+          .map((d) => {
+            const data = d.data();
+            const ts = data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now();
+            return {
+              videoId: String(data.videoId || d.id),
+              title: String(data.title || ''),
+              channelName: String(data.channelName || ''),
+              channelId: String(data.channelId || ''),
+              thumbnail: String(data.thumbnail || ''),
+              durationSec: Number(data.durationSec || 0),
+              lastPositionSec: Number(data.lastPositionSec || 0),
+              notes: Array.isArray(data.notes) ? (data.notes as TimestampNote[]) : [],
+              updatedAtMs: ts,
+            };
+          })
+          .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+        setState((prev) => ({
+          ...prev,
+          buckets: {
+            ...prev.buckets,
+            [profileId]: { subscriptions, playlists, history },
+          },
+        }));
+      } catch (error) {
+        notifySyncError(error, OperationType.LIST, subsPath);
+      }
+    },
+    [notifySyncError]
+  );
 
   // Auth listener & initial cloud hydration
   useEffect(() => {
@@ -341,7 +570,8 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         ]);
 
         if (profilesSnap.empty) {
-          const seedProfiles = state.profiles.slice(0, 8);
+          const snapshot = stateRef.current;
+          const seedProfiles = snapshot.profiles.slice(0, 8);
           await Promise.all(
             seedProfiles.map((prof) =>
               setDoc(doc(db, profilesPath, sanitizeId(prof.id)), {
@@ -369,13 +599,18 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
               })
             )
           );
+          await Promise.all(
+            seedProfiles.map((prof) =>
+              syncBucketToCloud(uid, sanitizeId(prof.id), snapshot.buckets[prof.id])
+            )
+          );
           await setDoc(doc(db, 'users', uid), {
             ownerId: uid,
             activeProfileId: sanitizeId(seedProfiles[0].id),
-            compactRail: state.compactRail,
+            compactRail: snapshot.compactRail,
             updatedAt: serverTimestamp(),
           });
-          onNotify?.('Profil tersinkron ke Cloud');
+          onNotifyRef.current?.('Profil & koleksi tersinkron ke Cloud');
         } else {
           const cloudProfiles: YouTubeProfile[] = profilesSnap.docs
             .map((d, idx) => hydrateProfile({ ...d.data(), id: d.id } as Partial<YouTubeProfile>, idx))
@@ -397,14 +632,13 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           await loadCloudBucket(uid, nextActiveId);
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, profilesPath);
+        notifySyncError(error, OperationType.GET, profilesPath);
       } finally {
         setSyncing(false);
       }
     });
     return unsub;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadCloudBucket, notifySyncError, syncBucketToCloud]);
 
   const signInWithGoogle = useCallback(async () => {
     try {
@@ -419,9 +653,16 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   }, [onNotify]);
 
   const logout = useCallback(async () => {
+    clearAllDebounceTimers();
     await signOut(auth);
-    onNotify?.('Keluar · Mode lokal aktif');
-  }, [onNotify]);
+    try {
+      localStorage.removeItem(LOCAL_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setState(createInitialLocalState());
+    onNotify?.('Keluar · Mode lokal bersih aktif');
+  }, [clearAllDebounceTimers, onNotify]);
 
   const switchProfile = useCallback(
     (profileId: string) => {
@@ -439,21 +680,10 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
 
       if (user) {
         void loadCloudBucket(user.uid, profileId);
-        const userRef = doc(db, 'users', user.uid);
-        updateDoc(userRef, {
-          activeProfileId: profileId,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {
-          setDoc(userRef, {
-            ownerId: user.uid,
-            activeProfileId: profileId,
-            compactRail: state.compactRail,
-            updatedAt: serverTimestamp(),
-          }).catch((e) => handleFirestoreError(e, OperationType.WRITE, `users/${user.uid}`));
-        });
+        void upsertUserSettings(user.uid, { activeProfileId: profileId });
       }
     },
-    [state.profiles, state.activeProfileId, state.compactRail, user, loadCloudBucket, onNotify]
+    [state.profiles, state.activeProfileId, user, loadCloudBucket, upsertUserSettings, onNotify]
   );
 
   // Alt+1..9 instant profile switching
@@ -474,17 +704,12 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   }, [state.profiles, switchProfile]);
 
   const toggleCompactRail = useCallback(() => {
-    setState((prev) => {
-      const next = !prev.compactRail;
-      if (user) {
-        updateDoc(doc(db, 'users', user.uid), {
-          compactRail: next,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-      }
-      return { ...prev, compactRail: next };
-    });
-  }, [user]);
+    const next = !stateRef.current.compactRail;
+    setState((prev) => ({ ...prev, compactRail: next }));
+    if (user) {
+      void upsertUserSettings(user.uid, { compactRail: next });
+    }
+  }, [user, upsertUserSettings]);
 
   const createProfile = useCallback(
     async (input: {
@@ -497,7 +722,7 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       const cleanName = input.name.trim().slice(0, 40);
       if (!cleanName) return;
       const id = sanitizeId(`prof-${Date.now()}`);
-      const shortcutIndex = Math.min(20, state.profiles.length + 1);
+      const shortcutIndex = getNextShortcutIndex(stateRef.current.profiles);
       const isFocus = input.preset === 'focus';
       const isMusic = input.preset === 'music';
 
@@ -559,16 +784,13 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          await updateDoc(doc(db, 'users', user.uid), {
-            activeProfileId: id,
-            updatedAt: serverTimestamp(),
-          });
+          await upsertUserSettings(user.uid, { activeProfileId: id });
         } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, path);
+          notifySyncError(error, OperationType.CREATE, path);
         }
       }
     },
-    [state.profiles.length, user, onNotify]
+    [user, onNotify, upsertUserSettings, notifySyncError]
   );
 
   const updateProfileMeta = useCallback(
@@ -607,11 +829,11 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             updatedAt: serverTimestamp(),
           });
         } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, path);
+          notifySyncError(error, OperationType.UPDATE, path);
         }
       }
     },
-    [user, onNotify]
+    [user, onNotify, notifySyncError]
   );
 
   const deleteProfile = useCallback(
@@ -636,19 +858,28 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       onNotify?.('Profil dihapus');
 
       if (user) {
-        const path = `users/${user.uid}/profiles/${profileId}`;
+        const uid = user.uid;
+        const path = `users/${uid}/profiles/${profileId}`;
         try {
-          await deleteDoc(doc(db, `users/${user.uid}/profiles`, profileId));
-          await updateDoc(doc(db, 'users', user.uid), {
-            activeProfileId: nextActive,
-            updatedAt: serverTimestamp(),
-          });
+          // Delete subcollection documents first so no orphaned documents remain
+          const subNames = ['subscriptions', 'playlists', 'history'] as const;
+          await Promise.all(
+            subNames.map(async (subName) => {
+              const subPath = `${path}/${subName}`;
+              const snap = await getDocs(
+                query(collection(db, subPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(100))
+              );
+              await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
+            })
+          );
+          await deleteDoc(doc(db, `users/${uid}/profiles`, profileId));
+          await upsertUserSettings(uid, { activeProfileId: nextActive });
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, path);
+          notifySyncError(error, OperationType.DELETE, path);
         }
       }
     },
-    [state.profiles, state.activeProfileId, user, onNotify]
+    [state.profiles, state.activeProfileId, user, onNotify, upsertUserSettings, notifySyncError]
   );
 
   const updateProfileExtensions = useCallback(
@@ -660,12 +891,23 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       }));
 
       if (user) {
+        // Merge rapid sequential patches so none are dropped during debounce window
+        pendingExtPatchesRef.current[profileId] = {
+          ...(pendingExtPatchesRef.current[profileId] || {}),
+          ...patch,
+        };
         const timerKey = `ext:${profileId}`;
         if (debounceTimers.current[timerKey]) {
           clearTimeout(debounceTimers.current[timerKey]);
         }
+        const uid = user.uid;
         debounceTimers.current[timerKey] = setTimeout(() => {
-          const path = `users/${user.uid}/profiles/${profileId}`;
+          delete debounceTimers.current[timerKey];
+          const mergedPatch = pendingExtPatchesRef.current[profileId];
+          delete pendingExtPatchesRef.current[profileId];
+          if (!mergedPatch) return;
+
+          const path = `users/${uid}/profiles/${profileId}`;
           const safePatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
           const allowedKeys: Array<keyof ProfileExtensions> = [
             'adFreeStreamPreferred',
@@ -681,50 +923,51 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             'focusTimerMinutes',
           ];
           for (const k of allowedKeys) {
-            if (patch[k] !== undefined) {
-              safePatch[k] = patch[k];
+            if (mergedPatch[k] !== undefined) {
+              safePatch[k] = mergedPatch[k];
             }
           }
-          updateDoc(doc(db, `users/${user.uid}/profiles`, profileId), safePatch).catch((err) =>
-            handleFirestoreError(err, OperationType.UPDATE, path)
+          updateDoc(doc(db, `users/${uid}/profiles`, profileId), safePatch).catch((err) =>
+            notifySyncError(err, OperationType.UPDATE, path)
           );
         }, 650);
       }
     },
-    [activeProfile.id, user]
+    [activeProfile.id, user, notifySyncError]
   );
 
-  // Persist cumulative SponsorBlock time-saved telemetry per profile
+  // Persist cumulative SponsorBlock time-saved telemetry per profile (deterministic stateRef, no setState mutation)
   const recordSponsorSaved = useCallback(
     (savedSec: number) => {
       if (savedSec <= 0) return;
       const profileId = activeProfile.id;
-      let nextSec = activeProfile.sponsorSkippedSec + savedSec;
-      let nextCount = activeProfile.sponsorSkippedCount + 1;
+      const currentProf = stateRef.current.profiles.find((p) => p.id === profileId);
+      const nextSec = Math.min(10_000_000, (currentProf?.sponsorSkippedSec || 0) + savedSec);
+      const nextCount = Math.min(1_000_000, (currentProf?.sponsorSkippedCount || 0) + 1);
 
       setState((prev) => ({
         ...prev,
-        profiles: prev.profiles.map((p) => {
-          if (p.id !== profileId) return p;
-          nextSec = Math.min(10_000_000, p.sponsorSkippedSec + savedSec);
-          nextCount = Math.min(1_000_000, p.sponsorSkippedCount + 1);
-          return { ...p, sponsorSkippedSec: nextSec, sponsorSkippedCount: nextCount };
-        }),
+        profiles: prev.profiles.map((p) =>
+          p.id === profileId ? { ...p, sponsorSkippedSec: nextSec, sponsorSkippedCount: nextCount } : p
+        ),
       }));
 
       if (user) {
+        const uid = user.uid;
         const timerKey = `sbstat:${profileId}`;
         if (debounceTimers.current[timerKey]) clearTimeout(debounceTimers.current[timerKey]);
         debounceTimers.current[timerKey] = setTimeout(() => {
-          updateDoc(doc(db, `users/${user.uid}/profiles`, profileId), {
-            sponsorSkippedSec: nextSec,
-            sponsorSkippedCount: nextCount,
+          delete debounceTimers.current[timerKey];
+          const latestProf = stateRef.current.profiles.find((p) => p.id === profileId);
+          updateDoc(doc(db, `users/${uid}/profiles`, profileId), {
+            sponsorSkippedSec: latestProf?.sponsorSkippedSec ?? nextSec,
+            sponsorSkippedCount: latestProf?.sponsorSkippedCount ?? nextCount,
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((err) => notifySyncError(err, OperationType.UPDATE, `users/${uid}/profiles/${profileId}`));
         }, 1200);
       }
     },
-    [activeProfile.id, activeProfile.sponsorSkippedSec, activeProfile.sponsorSkippedCount, user]
+    [activeProfile.id, user, notifySyncError]
   );
 
   // Export & Import Profiles JSON Backup
@@ -758,18 +1001,44 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           return false;
         }
 
-        const sanitizedProfiles = parsed.profiles.slice(0, 12).map((p, idx) => hydrateProfile(p, idx));
+        const seenProfileIds = new Set<string>();
+        const sanitizedProfiles: YouTubeProfile[] = [];
+        for (const rawProf of parsed.profiles.slice(0, 12)) {
+          const hydrated = hydrateProfile(rawProf, sanitizedProfiles.length);
+          if (seenProfileIds.has(hydrated.id)) continue;
+          seenProfileIds.add(hydrated.id);
+          sanitizedProfiles.push({ ...hydrated, shortcutIndex: sanitizedProfiles.length + 1 });
+        }
+        if (sanitizedProfiles.length === 0) {
+          onNotify?.('Tidak ada profil valid dalam file JSON');
+          return false;
+        }
+
         const sanitizedBuckets: Record<string, ProfileDataBucket> = {};
         for (const p of sanitizedProfiles) {
           const b = parsed.buckets?.[p.id];
-          sanitizedBuckets[p.id] = {
-            subscriptions: Array.isArray(b?.subscriptions) ? b.subscriptions.slice(0, 50) : [],
-            playlists:
-              Array.isArray(b?.playlists) && b.playlists.length > 0
-                ? b.playlists.slice(0, 30)
-                : createDefaultBucket().playlists,
-            history: Array.isArray(b?.history) ? b.history.slice(0, 40) : [],
-          };
+          const subscriptions = Array.isArray(b?.subscriptions)
+            ? b.subscriptions
+                .map(sanitizeSubscription)
+                .filter((s): s is ChannelSubscription => s !== null)
+                .slice(0, 50)
+            : [];
+          const playlists = Array.isArray(b?.playlists)
+            ? b.playlists
+                .map((pl, idx) => sanitizePlaylist(pl, idx))
+                .filter((pl): pl is ProfilePlaylist => pl !== null)
+                .slice(0, 30)
+            : [];
+          if (!playlists.some((pl) => pl.isWatchLater)) {
+            playlists.unshift({ id: 'watch-later', name: 'Tonton Nanti', isWatchLater: true, items: [] });
+          }
+          const history = Array.isArray(b?.history)
+            ? b.history
+                .map(sanitizeHistoryEntry)
+                .filter((h): h is WatchHistoryEntry => h !== null)
+                .slice(0, 40)
+            : [];
+          sanitizedBuckets[p.id] = { subscriptions, playlists, history };
         }
 
         setState((prev) => ({
@@ -782,32 +1051,72 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         if (user) {
           const uid = user.uid;
           await Promise.all(
-            sanitizedProfiles.map((prof) =>
-              setDoc(doc(db, `users/${uid}/profiles`, sanitizeId(prof.id)), {
-                ownerId: uid,
-                name: prof.name,
-                avatarKey: prof.avatarKey,
-                accentColor: prof.accentColor,
-                shortcutIndex: prof.shortcutIndex,
-                homeTopic: prof.homeTopic,
-                adFreeStreamPreferred: prof.adFreeStreamPreferred,
-                sponsorBlockEnabled: prof.sponsorBlockEnabled,
-                sponsorCategories: prof.sponsorCategories,
-                hideShorts: prof.hideShorts,
-                hideComments: prof.hideComments,
-                hideRelated: prof.hideRelated,
-                showDislikes: prof.showDislikes,
-                defaultSpeed: prof.defaultSpeed,
-                audioMode: prof.audioMode,
-                ambilightEnabled: prof.ambilightEnabled,
-                focusTimerMinutes: prof.focusTimerMinutes,
-                sponsorSkippedSec: prof.sponsorSkippedSec,
-                sponsorSkippedCount: prof.sponsorSkippedCount,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              }).catch(() => {})
-            )
+            sanitizedProfiles.map(async (prof) => {
+              const pid = sanitizeId(prof.id);
+              const ref = doc(db, `users/${uid}/profiles`, pid);
+              try {
+                const snap = await getDoc(ref);
+                if (snap.exists()) {
+                  // Comply with firestore.rules update groups (meta, extensions, stats separately)
+                  await updateDoc(ref, {
+                    name: prof.name,
+                    avatarKey: prof.avatarKey,
+                    accentColor: prof.accentColor,
+                    shortcutIndex: prof.shortcutIndex,
+                    homeTopic: prof.homeTopic,
+                    updatedAt: serverTimestamp(),
+                  });
+                  await updateDoc(ref, {
+                    adFreeStreamPreferred: prof.adFreeStreamPreferred,
+                    sponsorBlockEnabled: prof.sponsorBlockEnabled,
+                    sponsorCategories: prof.sponsorCategories,
+                    hideShorts: prof.hideShorts,
+                    hideComments: prof.hideComments,
+                    hideRelated: prof.hideRelated,
+                    showDislikes: prof.showDislikes,
+                    defaultSpeed: prof.defaultSpeed,
+                    audioMode: prof.audioMode,
+                    ambilightEnabled: prof.ambilightEnabled,
+                    focusTimerMinutes: prof.focusTimerMinutes,
+                    updatedAt: serverTimestamp(),
+                  });
+                  await updateDoc(ref, {
+                    sponsorSkippedSec: prof.sponsorSkippedSec,
+                    sponsorSkippedCount: prof.sponsorSkippedCount,
+                    updatedAt: serverTimestamp(),
+                  });
+                } else {
+                  await setDoc(ref, {
+                    ownerId: uid,
+                    name: prof.name,
+                    avatarKey: prof.avatarKey,
+                    accentColor: prof.accentColor,
+                    shortcutIndex: prof.shortcutIndex,
+                    homeTopic: prof.homeTopic,
+                    adFreeStreamPreferred: prof.adFreeStreamPreferred,
+                    sponsorBlockEnabled: prof.sponsorBlockEnabled,
+                    sponsorCategories: prof.sponsorCategories,
+                    hideShorts: prof.hideShorts,
+                    hideComments: prof.hideComments,
+                    hideRelated: prof.hideRelated,
+                    showDislikes: prof.showDislikes,
+                    defaultSpeed: prof.defaultSpeed,
+                    audioMode: prof.audioMode,
+                    ambilightEnabled: prof.ambilightEnabled,
+                    focusTimerMinutes: prof.focusTimerMinutes,
+                    sponsorSkippedSec: prof.sponsorSkippedSec,
+                    sponsorSkippedCount: prof.sponsorSkippedCount,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+                await syncBucketToCloud(uid, pid, sanitizedBuckets[prof.id]);
+              } catch (err) {
+                notifySyncError(err, OperationType.WRITE, `users/${uid}/profiles/${pid}`);
+              }
+            })
           );
+          await upsertUserSettings(uid, { activeProfileId: sanitizedProfiles[0].id });
         }
 
         onNotify?.(`${sanitizedProfiles.length} profil berhasil diimpor`);
@@ -817,27 +1126,28 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         return false;
       }
     },
-    [user, onNotify]
+    [user, onNotify, syncBucketToCloud, upsertUserSettings, notifySyncError]
   );
 
   const toggleSubscription = useCallback(
     async (channel: ChannelSubscription) => {
       const profileId = activeProfile.id;
-      const cleanChannelId = sanitizeId(channel.channelId || `ch-${channel.name.toLowerCase().replace(/\s+/g, '-')}`);
+      const cleanName = (channel.name || 'Channel').trim().slice(0, 120) || 'Channel';
+      const cleanChannelId = sanitizeId(channel.channelId || `ch-${cleanName.toLowerCase().replace(/\s+/g, '-')}`);
       const exists = activeBucket.subscriptions.some((s) => s.channelId === cleanChannelId);
 
       setState((prev) => {
         const bucket = prev.buckets[profileId] || createDefaultBucket();
         const nextSubs = exists
           ? bucket.subscriptions.filter((s) => s.channelId !== cleanChannelId)
-          : [{ ...channel, channelId: cleanChannelId, subscribedAtMs: Date.now() }, ...bucket.subscriptions];
+          : [{ ...channel, name: cleanName, channelId: cleanChannelId, subscribedAtMs: Date.now() }, ...bucket.subscriptions];
         return {
           ...prev,
           buckets: { ...prev.buckets, [profileId]: { ...bucket, subscriptions: nextSubs } },
         };
       });
 
-      onNotify?.(exists ? `Berhenti langganan ${channel.name}` : `Berlangganan ${channel.name}`);
+      onNotify?.(exists ? `Berhenti langganan ${cleanName}` : `Berlangganan ${cleanName}`);
 
       if (user) {
         const colPath = `users/${user.uid}/profiles/${profileId}/subscriptions`;
@@ -849,35 +1159,36 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
               ownerId: user.uid,
               profileId,
               channelId: cleanChannelId,
-              name: channel.name.slice(0, 120),
+              name: cleanName,
               url: channel.url.slice(0, 300),
               thumbnail: channel.thumbnail.slice(0, 300),
               subscribedAt: serverTimestamp(),
             });
           }
         } catch (error) {
-          handleFirestoreError(error, exists ? OperationType.DELETE : OperationType.CREATE, `${colPath}/${cleanChannelId}`);
+          notifySyncError(error, exists ? OperationType.DELETE : OperationType.CREATE, `${colPath}/${cleanChannelId}`);
         }
       }
     },
-    [activeProfile.id, activeBucket.subscriptions, user, onNotify]
+    [activeProfile.id, activeBucket.subscriptions, user, onNotify, notifySyncError]
   );
 
   const saveVideoToPlaylist = useCallback(
     async (playlistId: string, video: VideoItem) => {
+      if (!VIDEO_ID_RE.test(video.videoId)) return;
       const profileId = activeProfile.id;
-      const bucket = state.buckets[profileId] || createDefaultBucket();
+      const bucket = stateRef.current.buckets[profileId] || createDefaultBucket();
       const targetPl = bucket.playlists.find((p) => p.id === playlistId) || bucket.playlists[0];
       if (!targetPl) return;
 
       const compact: CompactPlaylistVideo = {
         videoId: video.videoId,
-        title: video.title.slice(0, 160),
-        channelName: video.channelName.slice(0, 80),
+        title: (video.title.trim() || 'YouTube Video').slice(0, 160),
+        channelName: (video.channelName.trim() || 'YouTube').slice(0, 80),
         channelId: video.channelId.slice(0, 64),
         thumbnail: video.thumbnail.slice(0, 240),
-        durationSec: video.durationSec,
-        durationLabel: video.durationLabel,
+        durationSec: Math.max(0, Math.min(86400, Math.floor(video.durationSec || 0))),
+        durationLabel: video.durationLabel.slice(0, 16),
       };
 
       const exists = targetPl.items.some((i) => i.videoId === video.videoId);
@@ -920,11 +1231,11 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             });
           }
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, `${colPath}/${targetPl.id}`);
+          notifySyncError(error, OperationType.WRITE, `${colPath}/${targetPl.id}`);
         }
       }
     },
-    [activeProfile.id, state.buckets, user, onNotify]
+    [activeProfile.id, user, onNotify, notifySyncError]
   );
 
   const createPlaylist = useCallback(
@@ -960,26 +1271,63 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             updatedAt: serverTimestamp(),
           });
         } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, `${colPath}/${id}`);
+          notifySyncError(error, OperationType.CREATE, `${colPath}/${id}`);
         }
       }
     },
-    [activeProfile.id, user, onNotify]
+    [activeProfile.id, user, onNotify, notifySyncError]
+  );
+
+  const deletePlaylist = useCallback(
+    async (playlistId: string) => {
+      const profileId = activeProfile.id;
+      const bucket = stateRef.current.buckets[profileId] || createDefaultBucket();
+      const target = bucket.playlists.find((p) => p.id === playlistId);
+      if (!target || target.isWatchLater) return;
+
+      setState((prev) => {
+        const b = prev.buckets[profileId] || createDefaultBucket();
+        return {
+          ...prev,
+          buckets: {
+            ...prev.buckets,
+            [profileId]: {
+              ...b,
+              playlists: b.playlists.filter((p) => p.id !== playlistId),
+            },
+          },
+        };
+      });
+      onNotify?.(`Playlist "${target.name}" dihapus`);
+
+      if (user) {
+        const colPath = `users/${user.uid}/profiles/${profileId}/playlists`;
+        try {
+          await deleteDoc(doc(db, colPath, sanitizeId(playlistId)));
+        } catch (error) {
+          notifySyncError(error, OperationType.DELETE, `${colPath}/${playlistId}`);
+        }
+      }
+    },
+    [activeProfile.id, user, onNotify, notifySyncError]
   );
 
   const recordWatchHistory = useCallback(
     (video: VideoItem, positionSec: number, durationSec: number) => {
+      if (!VIDEO_ID_RE.test(video.videoId)) return;
       const profileId = activeProfile.id;
       const safePos = Math.max(0, Math.min(86400, Math.floor(positionSec)));
       const safeDur = Math.max(0, Math.min(86400, Math.floor(durationSec || video.durationSec || 0)));
+      const safeTitle = (video.title.trim() || 'YouTube Video').slice(0, 200);
+      const safeChannel = (video.channelName.trim() || 'YouTube').slice(0, 120);
 
       setState((prev) => {
         const b = prev.buckets[profileId] || createDefaultBucket();
         const existingEntry = b.history.find((h) => h.videoId === video.videoId);
         const nextEntry: WatchHistoryEntry = {
           videoId: video.videoId,
-          title: video.title.slice(0, 200),
-          channelName: video.channelName.slice(0, 120),
+          title: safeTitle,
+          channelName: safeChannel,
           channelId: video.channelId.slice(0, 64),
           thumbnail: video.thumbnail.slice(0, 300),
           durationSec: safeDur,
@@ -998,12 +1346,14 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       });
 
       if (user) {
+        const uid = user.uid;
         const timerKey = `hist:${profileId}:${video.videoId}`;
         if (debounceTimers.current[timerKey]) {
           clearTimeout(debounceTimers.current[timerKey]);
         }
         debounceTimers.current[timerKey] = setTimeout(async () => {
-          const colPath = `users/${user.uid}/profiles/${profileId}/history`;
+          delete debounceTimers.current[timerKey];
+          const colPath = `users/${uid}/profiles/${profileId}/history`;
           const ref = doc(db, colPath, video.videoId);
           try {
             const snap = await getDoc(ref);
@@ -1015,11 +1365,11 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
               });
             } else {
               await setDoc(ref, {
-                ownerId: user.uid,
+                ownerId: uid,
                 profileId,
                 videoId: video.videoId,
-                title: video.title.slice(0, 200),
-                channelName: video.channelName.slice(0, 120),
+                title: safeTitle,
+                channelName: safeChannel,
                 channelId: video.channelId.slice(0, 64),
                 thumbnail: video.thumbnail.slice(0, 300),
                 durationSec: safeDur,
@@ -1029,40 +1379,46 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
               });
             }
           } catch (error) {
-            handleFirestoreError(error, OperationType.WRITE, `${colPath}/${video.videoId}`);
+            notifySyncError(error, OperationType.WRITE, `${colPath}/${video.videoId}`);
           }
         }, 4000);
       }
     },
-    [activeProfile.id, user]
+    [activeProfile.id, user, notifySyncError]
   );
 
   const addTimestampNote = useCallback(
     async (video: VideoItem, timeSec: number, text: string) => {
       const clean = text.trim().slice(0, 140);
-      if (!clean) return;
+      if (!clean || !VIDEO_ID_RE.test(video.videoId)) return;
       const profileId = activeProfile.id;
+      const safeTitle = (video.title.trim() || 'YouTube Video').slice(0, 200);
+      const safeChannel = (video.channelName.trim() || 'YouTube').slice(0, 120);
+      const safeTime = Math.max(0, Math.min(86400, Math.floor(timeSec)));
       const newNote: TimestampNote = {
         id: `n-${Date.now()}`,
-        timeSec: Math.max(0, Math.floor(timeSec)),
+        timeSec: safeTime,
         text: clean,
       };
 
-      let nextNotes: TimestampNote[] = [newNote];
+      // Compute deterministically from stateRef before calling setState (React 19 concurrent safe)
+      const currentBucket = stateRef.current.buckets[profileId] || createDefaultBucket();
+      const existingEntry = currentBucket.history.find((h) => h.videoId === video.videoId);
+      const nextNotes = [...(existingEntry?.notes || []), newNote].slice(-20);
+
       setState((prev) => {
         const b = prev.buckets[profileId] || createDefaultBucket();
-        const existingEntry = b.history.find((h) => h.videoId === video.videoId);
-        nextNotes = [...(existingEntry?.notes || []), newNote].slice(-20);
-        const nextEntry: WatchHistoryEntry = existingEntry
-          ? { ...existingEntry, notes: nextNotes, updatedAtMs: Date.now() }
+        const existing = b.history.find((h) => h.videoId === video.videoId);
+        const nextEntry: WatchHistoryEntry = existing
+          ? { ...existing, notes: nextNotes, updatedAtMs: Date.now() }
           : {
               videoId: video.videoId,
-              title: video.title.slice(0, 200),
-              channelName: video.channelName.slice(0, 120),
+              title: safeTitle,
+              channelName: safeChannel,
               channelId: video.channelId.slice(0, 64),
               thumbnail: video.thumbnail.slice(0, 300),
-              durationSec: video.durationSec || 0,
-              lastPositionSec: Math.floor(timeSec),
+              durationSec: Math.max(0, Math.min(86400, Math.floor(video.durationSec || 0))),
+              lastPositionSec: safeTime,
               notes: nextNotes,
               updatedAtMs: Date.now(),
             };
@@ -1090,28 +1446,33 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
               ownerId: user.uid,
               profileId,
               videoId: video.videoId,
-              title: video.title.slice(0, 200),
-              channelName: video.channelName.slice(0, 120),
+              title: safeTitle,
+              channelName: safeChannel,
               channelId: video.channelId.slice(0, 64),
               thumbnail: video.thumbnail.slice(0, 300),
-              durationSec: video.durationSec || 0,
-              lastPositionSec: Math.floor(timeSec),
+              durationSec: Math.max(0, Math.min(86400, Math.floor(video.durationSec || 0))),
+              lastPositionSec: safeTime,
               notes: nextNotes,
               updatedAt: serverTimestamp(),
             });
           }
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, `${colPath}/${video.videoId}`);
+          notifySyncError(error, OperationType.WRITE, `${colPath}/${video.videoId}`);
         }
       }
     },
-    [activeProfile.id, user]
+    [activeProfile.id, user, notifySyncError]
   );
 
   const removeTimestampNote = useCallback(
     async (videoId: string, noteId: string) => {
+      if (!VIDEO_ID_RE.test(videoId)) return;
       const profileId = activeProfile.id;
-      let nextNotes: TimestampNote[] = [];
+      const currentBucket = stateRef.current.buckets[profileId] || createDefaultBucket();
+      const targetEntry = currentBucket.history.find((h) => h.videoId === videoId);
+      if (!targetEntry) return;
+      const nextNotes = targetEntry.notes.filter((n) => n.id !== noteId);
+
       setState((prev) => {
         const b = prev.buckets[profileId] || createDefaultBucket();
         return {
@@ -1120,11 +1481,9 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
             ...prev.buckets,
             [profileId]: {
               ...b,
-              history: b.history.map((h) => {
-                if (h.videoId !== videoId) return h;
-                nextNotes = h.notes.filter((n) => n.id !== noteId);
-                return { ...h, notes: nextNotes };
-              }),
+              history: b.history.map((h) =>
+                h.videoId === videoId ? { ...h, notes: nextNotes } : h
+              ),
             },
           },
         };
@@ -1133,10 +1492,12 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       if (user) {
         const colPath = `users/${user.uid}/profiles/${profileId}/history`;
         const ref = doc(db, colPath, videoId);
-        updateDoc(ref, { notes: nextNotes, updatedAt: serverTimestamp() }).catch(() => {});
+        updateDoc(ref, { notes: nextNotes, updatedAt: serverTimestamp() }).catch((err) =>
+          notifySyncError(err, OperationType.UPDATE, `${colPath}/${videoId}`)
+        );
       }
     },
-    [activeProfile.id, user]
+    [activeProfile.id, user, notifySyncError]
   );
 
   const removeHistoryEntry = useCallback(
@@ -1155,12 +1516,45 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           },
         };
       });
-      if (user) {
-        deleteDoc(doc(db, `users/${user.uid}/profiles/${profileId}/history`, videoId)).catch(() => {});
+      if (user && VIDEO_ID_RE.test(videoId)) {
+        deleteDoc(doc(db, `users/${user.uid}/profiles/${profileId}/history`, videoId)).catch((err) =>
+          notifySyncError(err, OperationType.DELETE, `users/${user.uid}/profiles/${profileId}/history/${videoId}`)
+        );
       }
     },
-    [activeProfile.id, user]
+    [activeProfile.id, user, notifySyncError]
   );
+
+  const clearHistory = useCallback(async () => {
+    const profileId = activeProfile.id;
+    const currentBucket = stateRef.current.buckets[profileId] || createDefaultBucket();
+    if (currentBucket.history.length === 0) return;
+
+    setState((prev) => {
+      const b = prev.buckets[profileId] || createDefaultBucket();
+      return {
+        ...prev,
+        buckets: {
+          ...prev.buckets,
+          [profileId]: { ...b, history: [] },
+        },
+      };
+    });
+    onNotify?.('Riwayat profil dibersihkan');
+
+    if (user) {
+      const uid = user.uid;
+      const colPath = `users/${uid}/profiles/${profileId}/history`;
+      try {
+        const snap = await getDocs(
+          query(collection(db, colPath), where('ownerId', '==', uid), where('profileId', '==', profileId), limit(100))
+        );
+        await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
+      } catch (error) {
+        notifySyncError(error, OperationType.DELETE, colPath);
+      }
+    }
+  }, [activeProfile.id, user, onNotify, notifySyncError]);
 
   return {
     user,
@@ -1184,9 +1578,11 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     toggleSubscription,
     saveVideoToPlaylist,
     createPlaylist,
+    deletePlaylist,
     recordWatchHistory,
     addTimestampNote,
     removeTimestampNote,
     removeHistoryEntry,
+    clearHistory,
   };
 }

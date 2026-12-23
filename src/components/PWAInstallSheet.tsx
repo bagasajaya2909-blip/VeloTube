@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Download, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 export const PWAInstallTrigger: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
+
+  useEffect(() => {
+    if (!showGuide) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowGuide(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showGuide]);
 
   if (isInstalled) return null;
 
@@ -36,6 +45,9 @@ export const PWAInstallTrigger: React.FC<{ compact?: boolean }> = ({ compact = f
           onClick={() => setShowGuide(false)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pwa-install-title"
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-[#121215] border border-[#26262C] p-5 space-y-4"
           >
@@ -45,11 +57,12 @@ export const PWAInstallTrigger: React.FC<{ compact?: boolean }> = ({ compact = f
                 <div className="w-9 h-9 rounded-xl bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center">
                   <Smartphone className="w-4 h-4" />
                 </div>
-                <h3 className="font-display text-base font-bold text-[#F4F4F5]">Pasang VeloTube</h3>
+                <h3 id="pwa-install-title" className="font-display text-base font-bold text-[#F4F4F5]">Pasang VeloTube</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setShowGuide(false)}
+                aria-label="Tutup panduan instalasi"
                 className="w-8 h-8 rounded-lg bg-[#18181C] text-[#A1A1AA] hover:text-white flex items-center justify-center"
               >
                 <X className="w-4 h-4" />

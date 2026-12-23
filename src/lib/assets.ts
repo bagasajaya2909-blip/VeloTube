@@ -1,13 +1,19 @@
+import audioStageImg from '../assets/images/audio_mode_stage_1798013858734.webp';
+import avatarGamingImg from '../assets/images/avatar_profile_gaming_1798013860309.webp';
+import avatarMusicImg from '../assets/images/avatar_profile_music_1798013859164.webp';
+import avatarPersonalImg from '../assets/images/avatar_profile_personal_1798013858788.webp';
+import avatarWorkImg from '../assets/images/avatar_profile_work_1798013861999.webp';
+import heroBackdropImg from '../assets/images/cinema_hero_backdrop_1798013857685.webp';
 import type { AccentKey, AvatarKey, HomeCategory } from '../types';
 
 export const VISUAL_ASSETS = {
-  heroBackdrop: '/src/assets/images/cinema_hero_backdrop_1798013857685.jpg',
-  audioStage: '/src/assets/images/audio_mode_stage_1798013858734.jpg',
+  heroBackdrop: heroBackdropImg,
+  audioStage: audioStageImg,
   avatars: {
-    personal: '/src/assets/images/avatar_profile_personal_1798013858788.jpg',
-    work: '/src/assets/images/avatar_profile_work_1798013861999.jpg',
-    music: '/src/assets/images/avatar_profile_music_1798013859164.jpg',
-    gaming: '/src/assets/images/avatar_profile_gaming_1798013860309.jpg',
+    personal: avatarPersonalImg,
+    work: avatarWorkImg,
+    music: avatarMusicImg,
+    gaming: avatarGamingImg,
   } as Record<AvatarKey, string>,
 };
 

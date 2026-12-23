@@ -60,6 +60,12 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToast(null), 2800);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const store = useProfilesStore(notify);
   const { activeProfile, activeBucket } = store;
 
@@ -114,6 +120,17 @@ export default function App() {
   const playerRef = useRef<UnifiedPlayerHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const omniboxRef = useRef<HTMLFormElement | null>(null);
+  const feedAbortRef = useRef<AbortController | null>(null);
+  const watchAbortRef = useRef<AbortController | null>(null);
+  const lastHomeKeyRef = useRef<string>('');
+
+  // Abort pending requests on unmount
+  useEffect(() => {
+    return () => {
+      feedAbortRef.current?.abort();
+      watchAbortRef.current?.abort();
+    };
+  }, []);
 
   // Sync default playback speed & focus timer whenever active profile changes
   useEffect(() => {
@@ -123,24 +140,29 @@ export default function App() {
     );
   }, [activeProfile.id, activeProfile.defaultSpeed, activeProfile.focusTimerMinutes]);
 
-  // Countdown Focus Timer while watching
+  // Countdown Focus Timer while watching (single stable interval, pauses player when time is up)
+  const focusTimerRunning = focusRemainingSec !== null && focusRemainingSec > 0 && Boolean(activeVideo);
   useEffect(() => {
-    if (focusRemainingSec === null || !activeVideo) return;
-    if (focusRemainingSec <= 0) {
-      notify(`Timer Fokus ${activeProfile.name} selesai`);
-      setFocusRemainingSec(null);
-      return;
-    }
+    if (!focusTimerRunning) return;
     const timer = setInterval(() => {
-      setFocusRemainingSec((prev) => (prev !== null && prev > 0 ? prev - 1 : 0));
+      setFocusRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          playerRef.current?.pause();
+          notify(`Timer Fokus ${activeProfile.name} selesai · video dijeda`);
+          return null;
+        }
+        return prev - 1;
+      });
     }, 1000);
     return () => clearInterval(timer);
-  }, [focusRemainingSec, activeVideo, activeProfile.name, notify]);
+  }, [focusTimerRunning, activeProfile.name, notify]);
 
   // Reset Home category & clear search mode when switching profile
   useEffect(() => {
     setHomeCategory('all');
     setSearchModeQuery(null);
+    lastHomeKeyRef.current = '';
   }, [activeProfile.id]);
 
   // Debounced live search autocomplete suggestions
@@ -151,21 +173,21 @@ export default function App() {
       setActiveSuggestionIdx(-1);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      void fetchSearchSuggestions(trimmed)
+      void fetchSearchSuggestions(trimmed, controller.signal)
         .then((items) => {
-          if (!cancelled) {
+          if (!controller.signal.aborted) {
             setSuggestions(items);
             setActiveSuggestionIdx(-1);
           }
         })
         .catch(() => {
-          if (!cancelled) setSuggestions([]);
+          if (!controller.signal.aborted) setSuggestions([]);
         });
     }, 200);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [searchInput]);
@@ -191,9 +213,13 @@ export default function App() {
     [activeBucket.subscriptions]
   );
 
-  // Load blended / categorized YouTube Home feed
+  // Load blended / categorized YouTube Home feed with AbortController guard
   const loadCategoryFeed = useCallback(
     async (category: HomeCategory, topic: string, channelIdsKey: string, hideShorts: boolean) => {
+      feedAbortRef.current?.abort();
+      const controller = new AbortController();
+      feedAbortRef.current = controller;
+
       setFeedLoading(true);
       setFeedError(null);
       setResolvedChannel(null);
@@ -201,17 +227,26 @@ export default function App() {
       setSearchModeQuery(null);
       try {
         const channelIds = channelIdsKey ? channelIdsKey.split(',') : [];
-        const items = await fetchHomeFeedByCategory({
-          category,
-          topic,
-          channelIds,
-          hideShorts,
-        });
-        setFeedVideos(items);
+        const items = await fetchHomeFeedByCategory(
+          {
+            category,
+            topic,
+            channelIds,
+            hideShorts,
+          },
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          setFeedVideos(items);
+        }
       } catch (err) {
-        setFeedError(err instanceof Error ? err.message : 'Gagal memuat video.');
+        if (!controller.signal.aborted) {
+          setFeedError(err instanceof Error ? err.message : 'Gagal memuat video.');
+        }
       } finally {
-        setFeedLoading(false);
+        if (!controller.signal.aborted) {
+          setFeedLoading(false);
+        }
       }
     },
     []
@@ -220,6 +255,10 @@ export default function App() {
   const runSearchQuery = useCallback(async (query: string, hideShorts: boolean) => {
     const clean = query.trim();
     if (!clean) return;
+    feedAbortRef.current?.abort();
+    const controller = new AbortController();
+    feedAbortRef.current = controller;
+
     setFeedLoading(true);
     setFeedError(null);
     setResolvedChannel(null);
@@ -227,16 +266,27 @@ export default function App() {
     setSearchModeQuery(clean);
     setShowSuggestions(false);
     try {
-      const items = await searchYouTube(clean, hideShorts);
-      setFeedVideos(items);
+      const items = await searchYouTube(clean, hideShorts, controller.signal);
+      if (!controller.signal.aborted) {
+        setFeedVideos(items);
+      }
     } catch (err) {
-      setFeedError(err instanceof Error ? err.message : 'Gagal mencari video.');
+      if (!controller.signal.aborted) {
+        setFeedError(err instanceof Error ? err.message : 'Gagal mencari video.');
+      }
     } finally {
-      setFeedLoading(false);
+      if (!controller.signal.aborted) {
+        setFeedLoading(false);
+      }
     }
   }, []);
 
+  // Only fetch Home feed when viewing Home and inputs actually changed (avoids wasted background fetches on Watch)
   useEffect(() => {
+    if (view !== 'home' || searchModeQuery || resolvedChannel || resolvedPlaylistTitle) return;
+    const nextKey = `${activeProfile.id}|${activeProfile.homeTopic}|${activeProfile.hideShorts}|${homeCategory}|${subscribedChannelIdsKey}`;
+    if (lastHomeKeyRef.current === nextKey) return;
+    lastHomeKeyRef.current = nextKey;
     void loadCategoryFeed(
       homeCategory,
       activeProfile.homeTopic,
@@ -244,6 +294,10 @@ export default function App() {
       activeProfile.hideShorts
     );
   }, [
+    view,
+    searchModeQuery,
+    resolvedChannel,
+    resolvedPlaylistTitle,
     activeProfile.id,
     activeProfile.homeTopic,
     activeProfile.hideShorts,
@@ -252,7 +306,7 @@ export default function App() {
     loadCategoryFeed,
   ]);
 
-  // Load Subscriptions RSS feed when opening subscriptions view
+  // Load Subscriptions RSS feed when opening subscriptions view (with AbortController)
   useEffect(() => {
     if (view !== 'subscriptions') return;
     const realIds = activeBucket.subscriptions
@@ -262,16 +316,28 @@ export default function App() {
       setSubFeedVideos([]);
       return;
     }
+    const controller = new AbortController();
     setSubFeedLoading(true);
-    void fetchSubscriptionsFeed(realIds, activeProfile.hideShorts)
-      .then(setSubFeedVideos)
-      .finally(() => setSubFeedLoading(false));
+    void fetchSubscriptionsFeed(realIds, activeProfile.hideShorts, controller.signal)
+      .then((items) => {
+        if (!controller.signal.aborted) setSubFeedVideos(items);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setSubFeedLoading(false);
+      });
+    return () => controller.abort();
   }, [view, activeBucket.subscriptions, activeProfile.hideShorts]);
 
-  // Open a video in Watch Stage
+  // Open a video in Watch Stage with AbortController race-condition guard
   const openVideo = useCallback(
     async (video: VideoItem, customQueue?: VideoItem[]) => {
+      watchAbortRef.current?.abort();
+      const controller = new AbortController();
+      watchAbortRef.current = controller;
+
       setActiveVideo(video);
+      setVideoDetail(null);
       setView('watch');
       setVideoLoading(true);
       setCommentsLoading(true);
@@ -285,13 +351,21 @@ export default function App() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
 
       const [detailRes, sbRes, rydRes, commentsRes] = await Promise.all([
-        fetchVideoDetail(video.videoId, activeProfile.hideShorts).catch(() => null),
+        fetchVideoDetail(video.videoId, activeProfile.hideShorts, controller.signal).catch(() => null),
         activeProfile.sponsorBlockEnabled
-          ? fetchSponsorSegments(video.videoId, activeProfile.sponsorCategories)
+          ? fetchSponsorSegments(video.videoId, activeProfile.sponsorCategories, controller.signal).catch(() => [])
           : Promise.resolve([]),
-        fetchDislikeStats(video.videoId),
-        fetchVideoComments(video.videoId).catch(() => ({ comments: [], available: false })),
+        fetchDislikeStats(video.videoId, controller.signal).catch(() => ({
+          available: false,
+          likes: 0,
+          dislikes: 0,
+          rating: 0,
+          viewCount: 0,
+        })),
+        fetchVideoComments(video.videoId, controller.signal).catch(() => ({ comments: [], available: false })),
       ]);
+
+      if (controller.signal.aborted) return;
 
       if (detailRes) {
         setVideoDetail(detailRes);
@@ -306,16 +380,20 @@ export default function App() {
     [activeProfile.hideShorts, activeProfile.sponsorBlockEnabled, activeProfile.sponsorCategories]
   );
 
-  // Refetch SponsorBlock segments live if user toggles categories while watching
+  // Refetch SponsorBlock segments live if user toggles categories while watching (with AbortController)
   useEffect(() => {
     if (!activeVideo) return;
     if (!activeProfile.sponsorBlockEnabled) {
       setSponsorSegments([]);
       return;
     }
-    void fetchSponsorSegments(activeVideo.videoId, activeProfile.sponsorCategories).then(
-      setSponsorSegments
-    );
+    const controller = new AbortController();
+    void fetchSponsorSegments(activeVideo.videoId, activeProfile.sponsorCategories, controller.signal)
+      .then((segs) => {
+        if (!controller.signal.aborted) setSponsorSegments(segs);
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, [activeVideo?.videoId, activeProfile.sponsorBlockEnabled, activeProfile.sponsorCategories]);
 
   // Handle Omnibox Search or Smart YouTube URL Paste
@@ -599,8 +677,21 @@ export default function App() {
           )}
         </form>
 
-        {/* Zone 3: Single Primary Action Cluster (Install App / Active Profile Avatar) */}
+        {/* Zone 3: Single Primary Action Cluster (Mobile History / Install App / Active Profile Avatar) */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setView('history')}
+            aria-label="Riwayat tontonan"
+            title="Riwayat tontonan"
+            className={`lg:hidden w-10 h-10 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+              view === 'history'
+                ? 'bg-[var(--primary)] border-[var(--primary)] text-white'
+                : 'bg-[#18181C] border-[#26262C] text-[#A1A1AA] hover:text-white'
+            }`}
+          >
+            <History className="w-4 h-4" />
+          </button>
           <PWAInstallTrigger compact />
           <button
             type="button"
@@ -883,8 +974,29 @@ export default function App() {
                       onCopyTimestampLink={() => {
                         const sec = Math.floor(playerRef.current?.getCurrentTime() || 0);
                         const shareUrl = `https://youtu.be/${activeVideo.videoId}${sec > 0 ? `?t=${sec}` : ''}`;
-                        void navigator.clipboard?.writeText(shareUrl);
-                        notify('Tautan timestamp disalin');
+                        const fallbackCopy = () => {
+                          try {
+                            const ta = document.createElement('textarea');
+                            ta.value = shareUrl;
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            const ok = document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            notify(ok ? 'Tautan timestamp disalin' : 'Gagal menyalin tautan');
+                          } catch {
+                            notify('Gagal menyalin tautan');
+                          }
+                        };
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard
+                            .writeText(shareUrl)
+                            .then(() => notify('Tautan timestamp disalin'))
+                            .catch(fallbackCopy);
+                        } else {
+                          fallbackCopy();
+                        }
                       }}
                       onAddNote={(text) => {
                         const now = playerRef.current?.getCurrentTime() || 0;
@@ -1312,29 +1424,44 @@ export default function App() {
 
               {selectedPlaylist && selectedPlaylist.items.length > 0 ? (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="font-display text-base font-bold text-white">
                       {selectedPlaylist.name}
                     </h2>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const queueVids: VideoItem[] = selectedPlaylist.items.map((i) => ({
-                          ...i,
-                          channelUrl: '',
-                          views: 0,
-                          viewsLabel: '',
-                          publishedLabel: '',
-                          description: '',
-                          isShort: false,
-                        }));
-                        void openVideo(queueVids[0], queueVids);
-                      }}
-                      className="h-9 px-4 rounded-xl bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-white" />
-                      Putar Semua
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {!selectedPlaylist.isWatchLater && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void store.deletePlaylist(selectedPlaylist.id);
+                            setSelectedPlaylistId('watch-later');
+                          }}
+                          className="h-9 px-3 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus Playlist
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const queueVids: VideoItem[] = selectedPlaylist.items.map((i) => ({
+                            ...i,
+                            channelUrl: '',
+                            views: 0,
+                            viewsLabel: '',
+                            publishedLabel: '',
+                            description: '',
+                            isShort: false,
+                          }));
+                          void openVideo(queueVids[0], queueVids);
+                        }}
+                        className="h-9 px-4 rounded-xl bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-white" />
+                        Putar Semua
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
@@ -1361,12 +1488,25 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-10 text-center space-y-2">
+                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-10 text-center space-y-3">
                   <Bookmark className="w-8 h-8 text-[#71717A] mx-auto" />
                   <p className="text-sm font-medium text-[#F4F4F5]">Koleksi masih kosong</p>
                   <p className="text-xs text-[#A1A1AA]">
                     Simpan video favorit ke profil {activeProfile.name} agar mudah diputar ulang.
                   </p>
+                  {selectedPlaylist && !selectedPlaylist.isWatchLater && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void store.deletePlaylist(selectedPlaylist.id);
+                        setSelectedPlaylistId('watch-later');
+                      }}
+                      className="h-9 px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Hapus Playlist Ini
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1375,13 +1515,25 @@ export default function App() {
           {/* VIEW 4: WATCH HISTORY (WITH RESUME PROGRESS) */}
           {view === 'history' && (
             <div className="mx-auto max-w-[1440px] space-y-5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h1 className="font-display text-lg font-bold text-white">
                   Riwayat · {activeProfile.name}
                 </h1>
-                <span className="text-xs font-mono-num text-[#A1A1AA]">
-                  {activeBucket.history.length} video
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-mono-num text-[#A1A1AA]">
+                    {activeBucket.history.length} video
+                  </span>
+                  {activeBucket.history.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void store.clearHistory()}
+                      className="h-8 px-3 rounded-lg bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Bersihkan
+                    </button>
+                  )}
+                </div>
               </div>
 
               {activeBucket.history.length === 0 ? (
@@ -1419,7 +1571,7 @@ export default function App() {
                           type="button"
                           onClick={() => void store.removeHistoryEntry(h.videoId)}
                           aria-label="Hapus dari riwayat"
-                          className="absolute top-2 left-2 w-8 h-8 rounded-lg bg-black/80 hover:bg-[var(--primary)] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                          className="absolute top-2 left-2 w-8 h-8 rounded-lg bg-black/80 hover:bg-[var(--primary)] text-white flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

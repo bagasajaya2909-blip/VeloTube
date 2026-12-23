@@ -63,6 +63,7 @@ interface YTPlayerInstance {
 export interface UnifiedPlayerHandle {
   seekTo: (sec: number) => void;
   togglePlay: () => void;
+  pause: () => void;
   getCurrentTime: () => number;
 }
 
@@ -165,6 +166,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const [gestureFeedback, setGestureFeedback] = useState<{ side: 'left' | 'right'; text: string } | null>(null);
 
     const stageContainerRef = useRef<HTMLDivElement | null>(null);
+    const qualityMenuRef = useRef<HTMLDivElement | null>(null);
     const htmlVideoRef = useRef<HTMLVideoElement | null>(null);
     const ytHostRef = useRef<HTMLDivElement | null>(null);
     const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
@@ -175,20 +177,70 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const gestureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastTapRef = useRef<{ side: 'left' | 'right'; at: number }>({ side: 'left', at: 0 });
     const pendingResumeSecRef = useRef<number | null>(null);
+    const initialStartSecRef = useRef(initialStartSec);
+    initialStartSecRef.current = initialStartSec;
+
+    // Keep latest mutable props in a ref so YT IFrame event handlers never read stale closures
+    const latestRef = useRef({
+      loopVideo,
+      autoplayNext,
+      onVideoEnded,
+      playbackRate,
+      volume,
+      ccEnabled,
+    });
+    latestRef.current = {
+      loopVideo,
+      autoplayNext,
+      onVideoEnded,
+      playbackRate,
+      volume,
+      ccEnabled,
+    };
 
     const activeDirectSrc = audioMode ? audioUrl || streamUrl : selectedQualityUrl || streamUrl;
     const activeQualityLabel =
       qualities.find((q) => q.url === (selectedQualityUrl || streamUrl))?.label || 'Auto';
 
+    // Reset player session state ONLY when switching to a different videoId
     useEffect(() => {
+      const startAt = initialStartSecRef.current;
       undoneUuidsRef.current.clear();
+      pendingResumeSecRef.current = startAt > 5 ? startAt : null;
       setLastSkipped(null);
       setStreamFailed(false);
       setSelectedQualityUrl(null);
       setShowQualityMenu(false);
-      setCurrentTime(initialStartSec);
+      setCurrentTime(startAt);
       setDuration(video.durationSec || 0);
-    }, [video.videoId, video.durationSec, initialStartSec]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [video.videoId]);
+
+    // Update duration metadata if backend detail arrives after initial mount
+    useEffect(() => {
+      if (video.durationSec > 0) {
+        setDuration((prev) => (prev <= 0 ? video.durationSec : prev));
+      }
+    }, [video.durationSec]);
+
+    // Dismiss quality menu on outside click or Escape key
+    useEffect(() => {
+      if (!showQualityMenu) return;
+      const onPointerDown = (e: MouseEvent) => {
+        if (qualityMenuRef.current && !qualityMenuRef.current.contains(e.target as Node)) {
+          setShowQualityMenu(false);
+        }
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') setShowQualityMenu(false);
+      };
+      document.addEventListener('mousedown', onPointerDown);
+      window.addEventListener('keydown', onKeyDown);
+      return () => {
+        document.removeEventListener('mousedown', onPointerDown);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+    }, [showQualityMenu]);
 
     useEffect(() => {
       setUseDirectStream(Boolean(adFreeStreamPreferred && activeDirectSrc && !streamFailed));
@@ -206,6 +258,20 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       },
       [useDirectStream, duration]
     );
+
+    const pause = useCallback(() => {
+      if (useDirectStream && htmlVideoRef.current) {
+        htmlVideoRef.current.pause();
+        setIsPlaying(false);
+      } else if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.pauseVideo();
+          setIsPlaying(false);
+        } catch {
+          // ignore
+        }
+      }
+    }, [useDirectStream]);
 
     const togglePlay = useCallback(() => {
       if (useDirectStream && htmlVideoRef.current) {
@@ -307,9 +373,10 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       () => ({
         seekTo: performSeek,
         togglePlay,
+        pause,
         getCurrentTime: () => currentTime,
       }),
-      [performSeek, togglePlay, currentTime]
+      [performSeek, togglePlay, pause, currentTime]
     );
 
     // Mount / Update YouTube No-Cookie IFrame Player when not using direct stream
@@ -328,6 +395,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       }
 
       let cancelled = false;
+      const startSeconds = pendingResumeSecRef.current ?? (initialStartSecRef.current > 5 ? initialStartSecRef.current : 0);
 
       void loadYouTubeIframeAPI().then(() => {
         if (cancelled || !ytHostRef.current || !window.YT?.Player) return;
@@ -335,8 +403,9 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
         if (ytPlayerRef.current && ytReadyRef.current) {
           ytPlayerRef.current.loadVideoById({
             videoId: video.videoId,
-            startSeconds: initialStartSec > 5 ? initialStartSec : 0,
+            startSeconds,
           });
+          pendingResumeSecRef.current = null;
           return;
         }
 
@@ -355,18 +424,19 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
             rel: 0,
             modestbranding: 1,
             iv_load_policy: 3,
-            cc_load_policy: ccEnabled ? 1 : 0,
+            cc_load_policy: latestRef.current.ccEnabled ? 1 : 0,
             hl: 'id',
             playsinline: 1,
             enablejsapi: 1,
             origin: window.location.origin,
-            start: initialStartSec > 5 ? Math.floor(initialStartSec) : 0,
+            start: Math.floor(startSeconds),
           },
           events: {
             onReady: (e: { target: YTPlayerInstance }) => {
               ytReadyRef.current = true;
-              e.target.setPlaybackRate(playbackRate);
-              e.target.setVolume(volume);
+              pendingResumeSecRef.current = null;
+              e.target.setPlaybackRate(latestRef.current.playbackRate);
+              e.target.setVolume(latestRef.current.volume);
               const d = e.target.getDuration();
               if (d > 0) setDuration(d);
               e.target.playVideo();
@@ -379,12 +449,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
               } else if (e.data === 2) {
                 setIsPlaying(false);
               } else if (e.data === 0) {
-                if (loopVideo) {
+                if (latestRef.current.loopVideo) {
                   e.target.seekTo(0, true);
                   e.target.playVideo();
                 } else {
                   setIsPlaying(false);
-                  if (autoplayNext) onVideoEnded();
+                  if (latestRef.current.autoplayNext) latestRef.current.onVideoEnded();
                 }
               }
             },
@@ -395,11 +465,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       return () => {
         cancelled = true;
       };
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [useDirectStream, video.videoId]);
 
     useEffect(() => {
       return () => {
+        if (skipToastTimerRef.current) clearTimeout(skipToastTimerRef.current);
+        if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
         if (ytPlayerRef.current) {
           try {
             ytPlayerRef.current.destroy();
@@ -498,11 +569,40 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       setLastSkipped(null);
     };
 
-    const handleScrubClick = (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!duration || duration <= 0) return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      performSeek(ratio * duration);
+    const scrubFromClientX = (el: HTMLDivElement, clientX: number) => {
+      const targetDuration = duration > 0 ? duration : video.durationSec || 0;
+      if (targetDuration <= 0) return;
+      const rect = el.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      performSeek(ratio * targetDuration);
+    };
+
+    const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      scrubFromClientX(e.currentTarget, e.clientX);
+    };
+
+    const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.buttons !== 1) return;
+      scrubFromClientX(e.currentTarget, e.clientX);
+    };
+
+    const handleScrubKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const targetDuration = duration > 0 ? duration : video.durationSec || 0;
+      if (targetDuration <= 0) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        performSeek(currentTime + 5);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        performSeek(currentTime - 5);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        performSeek(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        performSeek(targetDuration);
+      }
     };
 
     const handleSelectQuality = (url: string) => {
@@ -555,22 +655,26 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                 playsInline
                 controls={!isMini}
                 loop={loopVideo}
-                crossOrigin="anonymous"
+                crossOrigin={ccEnabled && subtitles.length > 0 ? 'anonymous' : undefined}
                 onLoadedMetadata={(e) => {
                   const vid = e.currentTarget;
                   if (vid.duration && Number.isFinite(vid.duration)) setDuration(vid.duration);
-                  const resumeAt = pendingResumeSecRef.current ?? (initialStartSec > 5 ? initialStartSec : 0);
+                  const resumeAt =
+                    pendingResumeSecRef.current ??
+                    (initialStartSecRef.current > 5 ? initialStartSecRef.current : 0);
                   if (resumeAt > 0) {
                     vid.currentTime = resumeAt;
                     pendingResumeSecRef.current = null;
                   }
-                  vid.playbackRate = playbackRate;
-                  vid.volume = volume / 100;
+                  vid.playbackRate = latestRef.current.playbackRate;
+                  vid.volume = latestRef.current.volume / 100;
                 }}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 onEnded={() => {
-                  if (!loopVideo && autoplayNext) onVideoEnded();
+                  if (!latestRef.current.loopVideo && latestRef.current.autoplayNext) {
+                    latestRef.current.onVideoEnded();
+                  }
                 }}
                 onError={() => {
                   setStreamFailed(true);
@@ -595,18 +699,18 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
             )}
           </div>
 
-          {/* Android YouTube Double-Tap Gesture Zones (Edge strips so native controls remain clickable) */}
+          {/* Mobile Touch Double-Tap Gesture Zones (scoped to mobile & inset away from player controls) */}
           {!isMini && !audioMode && (
             <>
               <div
-                onClick={() => handleGestureTap('left')}
+                onTouchEnd={() => handleGestureTap('left')}
                 aria-hidden="true"
-                className="absolute left-0 top-0 bottom-14 w-[24%] z-10 cursor-pointer"
+                className="lg:hidden absolute left-0 top-12 bottom-16 w-[20%] z-10"
               />
               <div
-                onClick={() => handleGestureTap('right')}
+                onTouchEnd={() => handleGestureTap('right')}
                 aria-hidden="true"
-                className="absolute right-0 top-0 bottom-14 w-[24%] z-10 cursor-pointer"
+                className="lg:hidden absolute right-0 top-12 bottom-16 w-[20%] z-10"
               />
             </>
           )}
@@ -813,8 +917,10 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
               aria-valuemax={Math.floor(effectiveDuration)}
               aria-valuenow={Math.floor(currentTime)}
               tabIndex={0}
-              onClick={handleScrubClick}
-              className="group relative h-2.5 w-full rounded-full bg-[#1C1C22] cursor-pointer overflow-hidden"
+              onPointerDown={handleScrubPointerDown}
+              onPointerMove={handleScrubPointerMove}
+              onKeyDown={handleScrubKeyDown}
+              className="group relative h-2.5 w-full rounded-full bg-[#1C1C22] cursor-pointer overflow-hidden touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]"
             >
               <div
                 className="absolute inset-y-0 left-0 bg-[var(--primary)] transition-[width] duration-150"
@@ -915,7 +1021,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                 </button>
 
                 {/* Quality Selector */}
-                <div className="relative">
+                <div ref={qualityMenuRef} className="relative">
                   <button
                     type="button"
                     onClick={() => setShowQualityMenu((v) => !v)}

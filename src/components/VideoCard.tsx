@@ -134,7 +134,7 @@ export const VideoCard: React.FC<VideoCardProps> = ({
             className={`absolute top-2 right-2 w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-150 ${
               isSaved
                 ? 'bg-[var(--primary)] text-white opacity-100'
-                : 'bg-black/75 text-[#F4F4F5] opacity-0 group-hover:opacity-100 hover:bg-black'
+                : 'bg-black/75 text-[#F4F4F5] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black'
             }`}
           >
             {isSaved ? <Check className="w-4 h-4" /> : <Bookmark className="w-4 h-4" />}

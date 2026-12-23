@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Pencil, Trash2, Upload, X } from 'lucide-react';
 import { ACCENT_OPTIONS, ACCENT_THEMES, AVATAR_OPTIONS, VISUAL_ASSETS } from '../lib/assets';
 import { formatSavedDuration } from '../lib/youtubeApi';
@@ -45,6 +45,15 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [homeTopic, setHomeTopic] = useState('');
   const [preset, setPreset] = useState<'standard' | 'focus' | 'music'>('standard');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -104,13 +113,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="profile-modal-title"
         onClick={(e) => e.stopPropagation()}
         className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-[#121215] border border-[#26262C] p-5 space-y-5 max-h-[90vh] overflow-y-auto"
       >
         <div className="w-10 h-1 rounded-full bg-[#3F3F46] mx-auto sm:hidden" />
 
         <div className="flex items-center justify-between gap-2">
-          <h2 className="font-display text-base font-bold text-[#F4F4F5]">Profil Akun</h2>
+          <h2 id="profile-modal-title" className="font-display text-base font-bold text-[#F4F4F5]">Profil Akun</h2>
           <div className="flex items-center gap-1.5">
             <button
               type="button"

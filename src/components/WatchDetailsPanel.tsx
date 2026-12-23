@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BadgeCheck,
   Bell,
@@ -108,6 +108,25 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   const [newPlName, setNewPlName] = useState('');
   const [noteDraft, setNoteDraft] = useState('');
   const [bottomTab, setBottomTab] = useState<'comments' | 'notes'>('comments');
+  const saveMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showSaveMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (saveMenuRef.current && !saveMenuRef.current.contains(e.target as Node)) {
+        setShowSaveMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSaveMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showSaveMenu]);
 
   const likeRatio =
     dislikes.available && dislikes.likes + dislikes.dislikes > 0
@@ -170,7 +189,7 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
         </div>
 
         {/* Right: YouTube-Style Action Bar */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-0.5 max-w-full">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
           <div className="flex flex-col shrink-0">
             <div className="flex items-center h-10 rounded-full bg-[#18181C] border border-[#26262C] overflow-hidden text-[13px] font-mono-num">
               <div className="flex items-center gap-1.5 px-3.5 text-[#F4F4F5]">
@@ -203,7 +222,7 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
             <span>Bagikan</span>
           </button>
 
-          <div className="relative shrink-0">
+          <div ref={saveMenuRef} className="relative shrink-0">
             <button
               type="button"
               onClick={() => setShowSaveMenu((v) => !v)}

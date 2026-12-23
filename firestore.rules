@@ -79,7 +79,10 @@ service cloud.firestore {
         && data.sponsorBlockEnabled is bool
         && data.sponsorCategories is list
         && data.sponsorCategories.size() <= 8
-        && (data.sponsorCategories.size() == 0 || data.sponsorCategories[0] is string)
+        && data.sponsorCategories.hasOnly([
+          'sponsor', 'selfpromo', 'interaction', 'intro',
+          'outro', 'preview', 'filler', 'music_offtopic'
+        ])
         && data.hideShorts is bool
         && data.hideComments is bool
         && data.hideRelated is bool
@@ -92,6 +95,28 @@ service cloud.firestore {
         && (!('sponsorSkippedCount' in data) || (data.sponsorSkippedCount is number && data.sponsorSkippedCount >= 0 && data.sponsorSkippedCount <= 1000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPlaylistItem(item) {
+      return item is map
+        && item.keys().hasAll(['videoId', 'title', 'channelName', 'channelId', 'thumbnail', 'durationSec', 'durationLabel'])
+        && item.keys().hasOnly(['videoId', 'title', 'channelName', 'channelId', 'thumbnail', 'durationSec', 'durationLabel'])
+        && isValidVideoId(item.videoId)
+        && item.title is string && item.title.size() >= 1 && item.title.size() <= 160
+        && item.channelName is string && item.channelName.size() >= 1 && item.channelName.size() <= 80
+        && item.channelId is string && item.channelId.size() <= 64
+        && item.thumbnail is string && item.thumbnail.size() <= 240
+        && item.durationSec is number && item.durationSec >= 0 && item.durationSec <= 86400
+        && item.durationLabel is string && item.durationLabel.size() <= 16;
+    }
+
+    function isValidNote(note) {
+      return note is map
+        && note.keys().hasAll(['id', 'timeSec', 'text'])
+        && note.keys().hasOnly(['id', 'timeSec', 'text'])
+        && isValidId(note.id)
+        && note.timeSec is number && note.timeSec >= 0 && note.timeSec <= 86400
+        && note.text is string && note.text.size() >= 1 && note.text.size() <= 140;
     }
 
     function isValidSubscription(data, userId, profileId, channelId) {
@@ -116,7 +141,7 @@ service cloud.firestore {
         && data.isWatchLater is bool
         && data.items is list
         && data.items.size() <= 100
-        && (data.items.size() == 0 || data.items[0] is map)
+        && (data.items.size() == 0 || (isValidPlaylistItem(data.items[0]) && isValidPlaylistItem(data.items[data.items.size() - 1])))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -142,7 +167,7 @@ service cloud.firestore {
         && data.lastPositionSec is number && data.lastPositionSec >= 0 && data.lastPositionSec <= 86400
         && data.notes is list
         && data.notes.size() <= 20
-        && (data.notes.size() == 0 || data.notes[0] is map)
+        && (data.notes.size() == 0 || (isValidNote(data.notes[0]) && isValidNote(data.notes[data.notes.size() - 1])))
         && data.updatedAt is timestamp;
     }
 

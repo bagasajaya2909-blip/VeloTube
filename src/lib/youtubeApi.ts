@@ -43,21 +43,24 @@ export function looksLikeYouTubeUrl(input: string): boolean {
   return /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(trimmed);
 }
 
-export async function fetchSearchSuggestions(query: string): Promise<string[]> {
+export async function fetchSearchSuggestions(query: string, signal?: AbortSignal): Promise<string[]> {
   const clean = query.trim();
   if (clean.length < 2 || looksLikeYouTubeUrl(clean)) return [];
-  const res = await fetch(`/api/youtube/suggest?q=${encodeURIComponent(clean)}`);
+  const res = await fetch(`/api/youtube/suggest?q=${encodeURIComponent(clean)}`, { signal });
   if (!res.ok) return [];
   const data = (await res.json()) as { suggestions?: string[] };
   return data.suggestions || [];
 }
 
-export async function fetchHomeFeedByCategory(params: {
-  category: HomeCategory;
-  topic: string;
-  channelIds: string[];
-  hideShorts: boolean;
-}): Promise<VideoItem[]> {
+export async function fetchHomeFeedByCategory(
+  params: {
+    category: HomeCategory;
+    topic: string;
+    channelIds: string[];
+    hideShorts: boolean;
+  },
+  signal?: AbortSignal
+): Promise<VideoItem[]> {
   const qs = new URLSearchParams({
     category: params.category,
     topic: params.topic,
@@ -66,42 +69,49 @@ export async function fetchHomeFeedByCategory(params: {
   if (params.channelIds.length > 0) {
     qs.set('channelIds', params.channelIds.slice(0, 10).join(','));
   }
-  const res = await fetch(`/api/youtube/home?${qs.toString()}`);
+  const res = await fetch(`/api/youtube/home?${qs.toString()}`, { signal });
   if (!res.ok) throw new Error('Gagal memuat beranda YouTube.');
   const data = (await res.json()) as { videos?: VideoItem[] };
   return data.videos || [];
 }
 
-export async function searchYouTube(query: string, hideShorts: boolean): Promise<VideoItem[]> {
+export async function searchYouTube(query: string, hideShorts: boolean, signal?: AbortSignal): Promise<VideoItem[]> {
   const params = new URLSearchParams({
     q: query.trim(),
     hideShorts: String(hideShorts),
   });
-  const res = await fetch(`/api/youtube/search?${params.toString()}`);
+  const res = await fetch(`/api/youtube/search?${params.toString()}`, { signal });
   if (!res.ok) throw new Error('Gagal mencari video YouTube.');
   const data = (await res.json()) as { videos?: VideoItem[] };
   return data.videos || [];
 }
 
-export async function fetchVideoDetail(videoId: string, hideShorts: boolean): Promise<VideoDetailResponse> {
+export async function fetchVideoDetail(
+  videoId: string,
+  hideShorts: boolean,
+  signal?: AbortSignal
+): Promise<VideoDetailResponse> {
   const params = new URLSearchParams({ hideShorts: String(hideShorts) });
-  const res = await fetch(`/api/youtube/video/${encodeURIComponent(videoId)}?${params.toString()}`);
+  const res = await fetch(`/api/youtube/video/${encodeURIComponent(videoId)}?${params.toString()}`, { signal });
   if (!res.ok) throw new Error('Gagal memuat detail video.');
   return (await res.json()) as VideoDetailResponse;
 }
 
-export async function fetchVideoComments(videoId: string): Promise<{
+export async function fetchVideoComments(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<{
   comments: YouTubeComment[];
   available: boolean;
 }> {
-  const res = await fetch(`/api/youtube/comments/${encodeURIComponent(videoId)}`);
+  const res = await fetch(`/api/youtube/comments/${encodeURIComponent(videoId)}`, { signal });
   if (!res.ok) return { comments: [], available: false };
   return (await res.json()) as { comments: YouTubeComment[]; available: boolean };
 }
 
-export async function resolveYouTubeUrl(url: string): Promise<ResolveResult> {
+export async function resolveYouTubeUrl(url: string, signal?: AbortSignal): Promise<ResolveResult> {
   const params = new URLSearchParams({ url: url.trim() });
-  const res = await fetch(`/api/youtube/resolve?${params.toString()}`);
+  const res = await fetch(`/api/youtube/resolve?${params.toString()}`, { signal });
   const data = (await res.json()) as ResolveResult & { error?: string };
   if (!res.ok) {
     throw new Error(data.error || 'Tautan YouTube tidak valid.');
@@ -109,13 +119,17 @@ export async function resolveYouTubeUrl(url: string): Promise<ResolveResult> {
   return data;
 }
 
-export async function fetchSubscriptionsFeed(channelIds: string[], hideShorts: boolean): Promise<VideoItem[]> {
+export async function fetchSubscriptionsFeed(
+  channelIds: string[],
+  hideShorts: boolean,
+  signal?: AbortSignal
+): Promise<VideoItem[]> {
   if (channelIds.length === 0) return [];
   const params = new URLSearchParams({
     channelIds: channelIds.join(','),
     hideShorts: String(hideShorts),
   });
-  const res = await fetch(`/api/youtube/feed?${params.toString()}`);
+  const res = await fetch(`/api/youtube/feed?${params.toString()}`, { signal });
   if (!res.ok) return [];
   const data = (await res.json()) as { videos?: VideoItem[] };
   return data.videos || [];
@@ -123,21 +137,22 @@ export async function fetchSubscriptionsFeed(channelIds: string[], hideShorts: b
 
 export async function fetchSponsorSegments(
   videoId: string,
-  categories: SponsorCategory[]
+  categories: SponsorCategory[],
+  signal?: AbortSignal
 ): Promise<SponsorSegment[]> {
   if (!videoId || categories.length === 0) return [];
   const params = new URLSearchParams({
     videoId,
     categories: categories.join(','),
   });
-  const res = await fetch(`/api/youtube/sponsorblock?${params.toString()}`);
+  const res = await fetch(`/api/youtube/sponsorblock?${params.toString()}`, { signal });
   if (!res.ok) return [];
   const data = (await res.json()) as { segments?: SponsorSegment[] };
   return data.segments || [];
 }
 
-export async function fetchDislikeStats(videoId: string): Promise<DislikeStats> {
-  const res = await fetch(`/api/youtube/dislikes?videoId=${encodeURIComponent(videoId)}`);
+export async function fetchDislikeStats(videoId: string, signal?: AbortSignal): Promise<DislikeStats> {
+  const res = await fetch(`/api/youtube/dislikes?videoId=${encodeURIComponent(videoId)}`, { signal });
   if (!res.ok) {
     return { available: false, likes: 0, dislikes: 0, rating: 0, viewCount: 0 };
   }
