@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Cloud, CloudOff, Download, LogOut, Pencil, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { APP_VERSION } from '../lib/appUpdater';
 import { ACCENT_OPTIONS, ACCENT_THEMES, AVATAR_OPTIONS, VISUAL_ASSETS } from '../lib/assets';
 import { formatSavedDuration } from '../lib/youtubeApi';
 import type { AccentKey, AvatarKey, YouTubeProfile } from '../types';
@@ -12,6 +13,8 @@ interface ProfileModalProps {
   user: User | null;
   syncing: boolean;
   youtubeSyncing: boolean;
+  updateAvailableTag?: string | null;
+  onCheckUpdate?: () => void;
   onSignInGoogle: () => void;
   onSyncYouTube: () => void;
   onLogout: () => void;
@@ -40,6 +43,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   user,
   syncing,
   youtubeSyncing,
+  updateAvailableTag,
+  onCheckUpdate,
   onSignInGoogle,
   onSyncYouTube,
   onLogout,
@@ -258,6 +263,26 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 : 'Tarik Playlist & Channel dari YouTube'}
             </span>
           </button>
+
+          {onCheckUpdate && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onCheckUpdate();
+              }}
+              className={`w-full h-9 px-3 rounded-xl border text-xs font-medium flex items-center justify-between transition-colors ${
+                updateAvailableTag
+                  ? 'bg-[#16A34A]/15 border-[#16A34A]/45 text-[#4ADE80]'
+                  : 'bg-[#121215] hover:bg-[#18181C] border-[#26262C] text-[#A1A1AA] hover:text-white'
+              }`}
+            >
+              <span>VeloTube v{APP_VERSION}</span>
+              <span className="font-semibold">
+                {updateAvailableTag ? `Update ke ${updateAvailableTag}` : 'Cek Update'}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Visual Quick Switcher Grid with Accent Ring & Edit/Delete */}

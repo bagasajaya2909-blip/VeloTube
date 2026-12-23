@@ -12,6 +12,7 @@ import {
 import {
   convertAndDownloadMp3,
   downloadDirectMedia,
+  recordDownloadMeta,
   resolveDownloadStreams,
   type DownloadMediaOption,
   type ResolvedDownloadStreams,
@@ -101,6 +102,16 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         ext: option.ext,
         mimeType: option.mimeType,
       });
+      recordDownloadMeta({
+        filename: saved.filename,
+        title: video.title,
+        channelName: video.channelName,
+        thumbnail: video.thumbnail,
+        videoId: video.videoId,
+        kind: option.kind,
+        ext: option.ext,
+        savedPath: saved.savedPath,
+      });
       setLastSaved(saved.savedPath);
       onNotify(`Mengunduh ke ${saved.savedPath}`);
     } catch (err) {
@@ -128,6 +139,16 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           setProgressPct(pct);
           setProgressStage(stage);
         },
+      });
+      recordDownloadMeta({
+        filename: saved.filename,
+        title: video.title,
+        channelName: video.channelName,
+        thumbnail: video.thumbnail,
+        videoId: video.videoId,
+        kind: 'audio',
+        ext: 'mp3',
+        savedPath: saved.savedPath,
       });
       setLastSaved(saved.savedPath);
       onNotify(`MP3 tersimpan: ${saved.savedPath}`);

@@ -1,6 +1,18 @@
 import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import type { VideoQualityOption } from '../types';
 
+interface NativeDownloadRecord {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  dateModifiedMs: number;
+  kind: 'video' | 'audio';
+  savedPath: string;
+  contentUri?: string;
+  streamUrl?: string;
+}
+
 interface VeloDownloaderPlugin {
   downloadUrl(options: {
     url: string;
@@ -13,6 +25,9 @@ interface VeloDownloaderPlugin {
     filename: string;
     mimeType: string;
   }): Promise<{ filename: string; savedPath: string; bytes: number }>;
+  listDownloads(): Promise<{ items: NativeDownloadRecord[] }>;
+  deleteDownload(options: { id?: string; filename?: string }): Promise<{ deleted: boolean }>;
+  openExternal(options: { contentUri: string; mimeType: string }): Promise<void>;
 }
 
 const VeloDownloader = registerPlugin<VeloDownloaderPlugin>('VeloDownloader');
@@ -482,4 +497,150 @@ export async function convertAndDownloadMp3(params: {
 
   onProgress?.(100, 'Selesai!');
   return { filename, savedPath: filename };
+}
+
+export interface OfflineDownloadItem {
+  id: string;
+  filename: string;
+  title: string;
+  channelName: string;
+  thumbnail: string;
+  videoId?: string;
+  mimeType: string;
+  ext: string;
+  kind: 'video' | 'audio';
+  sizeBytes: number;
+  dateModifiedMs: number;
+  savedPath: string;
+  contentUri?: string;
+  streamUrl?: string;
+}
+
+interface StoredDownloadMeta {
+  filename: string;
+  title: string;
+  channelName: string;
+  thumbnail: string;
+  videoId?: string;
+  kind: 'video' | 'audio';
+  ext: string;
+  savedPath: string;
+  downloadedAt: number;
+}
+
+const DOWNLOADS_META_KEY = 'velotube_downloads_meta_v1';
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function readStoredDownloadMeta(): StoredDownloadMeta[] {
+  try {
+    const raw = localStorage.getItem(DOWNLOADS_META_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoredDownloadMeta[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredDownloadMeta(list: StoredDownloadMeta[]): void {
+  try {
+    localStorage.setItem(DOWNLOADS_META_KEY, JSON.stringify(list.slice(0, 120)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function recordDownloadMeta(entry: Omit<StoredDownloadMeta, 'downloadedAt'>): void {
+  const prev = readStoredDownloadMeta().filter(
+    (x) => x.filename.toLowerCase() !== entry.filename.toLowerCase()
+  );
+  writeStoredDownloadMeta([{ ...entry, downloadedAt: Date.now() }, ...prev]);
+}
+
+function extractExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  if (dot > 0 && dot < filename.length - 1) {
+    return filename.slice(dot + 1).toLowerCase();
+  }
+  return 'mp4';
+}
+
+function stripExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  return dot > 0 ? filename.slice(0, dot) : filename;
+}
+
+export async function listOfflineDownloads(): Promise<OfflineDownloadItem[]> {
+  const metaList = readStoredDownloadMeta();
+  const metaByFilename = new Map<string, StoredDownloadMeta>();
+  for (const m of metaList) {
+    metaByFilename.set(m.filename.toLowerCase(), m);
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    const res = await VeloDownloader.listDownloads();
+    const items = Array.isArray(res?.items) ? res.items : [];
+    return items.map((rec) => {
+      const meta = metaByFilename.get(rec.filename.toLowerCase());
+      return {
+        id: rec.id,
+        filename: rec.filename,
+        title: meta?.title || stripExtension(rec.filename),
+        channelName: meta?.channelName || '',
+        thumbnail: meta?.thumbnail || '',
+        videoId: meta?.videoId,
+        mimeType: rec.mimeType,
+        ext: extractExtension(rec.filename),
+        kind: rec.kind,
+        sizeBytes: rec.sizeBytes,
+        dateModifiedMs: rec.dateModifiedMs,
+        savedPath: rec.savedPath,
+        contentUri: rec.contentUri,
+        streamUrl: rec.streamUrl,
+      };
+    });
+  }
+
+  // Web/PWA fallback: display recorded download history
+  return metaList.map((m) => ({
+    id: `web-${m.filename}`,
+    filename: m.filename,
+    title: m.title,
+    channelName: m.channelName,
+    thumbnail: m.thumbnail,
+    videoId: m.videoId,
+    mimeType: m.kind === 'audio' ? 'audio/mpeg' : 'video/mp4',
+    ext: m.ext,
+    kind: m.kind,
+    sizeBytes: 0,
+    dateModifiedMs: m.downloadedAt,
+    savedPath: m.savedPath,
+  }));
+}
+
+export async function deleteOfflineDownload(item: OfflineDownloadItem): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    await VeloDownloader.deleteDownload({ id: item.id, filename: item.filename });
+  }
+  const next = readStoredDownloadMeta().filter(
+    (m) => m.filename.toLowerCase() !== item.filename.toLowerCase()
+  );
+  writeStoredDownloadMeta(next);
+}
+
+export async function openOfflineDownloadExternal(item: OfflineDownloadItem): Promise<void> {
+  if (!Capacitor.isNativePlatform() || !item.contentUri) {
+    throw new Error('Buka di aplikasi perangkat hanya tersedia di Android');
+  }
+  await VeloDownloader.openExternal({
+    contentUri: item.contentUri,
+    mimeType: item.mimeType || '*/*',
+  });
 }

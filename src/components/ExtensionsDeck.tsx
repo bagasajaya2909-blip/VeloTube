@@ -12,6 +12,7 @@ import {
   Sparkles,
   ThumbsDown,
 } from 'lucide-react';
+import { APP_VERSION } from '../lib/appUpdater';
 import { VISUAL_ASSETS } from '../lib/assets';
 import { formatSavedDuration, SPONSOR_CATEGORY_META } from '../lib/youtubeApi';
 import type { ProfileExtensions, SponsorCategory, YouTubeProfile } from '../types';
@@ -19,6 +20,8 @@ import type { ProfileExtensions, SponsorCategory, YouTubeProfile } from '../type
 interface ExtensionsDeckProps {
   profile: YouTubeProfile;
   onUpdate: (patch: Partial<ProfileExtensions>) => void;
+  onCheckUpdate?: () => void;
+  updateAvailableTag?: string | null;
 }
 
 const ALL_CATEGORIES: SponsorCategory[] = [
@@ -35,7 +38,12 @@ const ALL_CATEGORIES: SponsorCategory[] = [
 const FOCUS_PRESETS = [0, 15, 30, 45, 60];
 const DEFAULT_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 
-export const ExtensionsDeck: React.FC<ExtensionsDeckProps> = ({ profile, onUpdate }) => {
+export const ExtensionsDeck: React.FC<ExtensionsDeckProps> = ({
+  profile,
+  onUpdate,
+  onCheckUpdate,
+  updateAvailableTag,
+}) => {
   const tiles: Array<{
     key: keyof ProfileExtensions;
     label: string;
@@ -205,14 +213,42 @@ export const ExtensionsDeck: React.FC<ExtensionsDeckProps> = ({ profile, onUpdat
 
       {/* SponsorBlock Categories */}
       <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-4 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#F4F4F5]">
             <EyeOff className="w-4 h-4 text-[#16A34A]" />
             Segmen SponsorBlock
           </span>
-          <span className="text-xs font-mono-num text-[#A1A1AA]">
-            {profile.sponsorCategories.length} dipilih
-          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onUpdate({ sponsorBlockEnabled: true, sponsorCategories: ['sponsor'] })}
+              className="px-2 py-1 rounded-lg bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-[11px] font-medium text-[#D4D4D8]"
+            >
+              Minimal
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdate({
+                  sponsorBlockEnabled: true,
+                  sponsorCategories: ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro'],
+                })
+              }
+              className="px-2 py-1 rounded-lg bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-[11px] font-medium text-[#D4D4D8]"
+            >
+              Seimbang
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdate({ sponsorBlockEnabled: true, sponsorCategories: [...ALL_CATEGORIES] })}
+              className="px-2 py-1 rounded-lg bg-[#16A34A]/15 hover:bg-[#16A34A]/25 border border-[#16A34A]/40 text-[11px] font-semibold text-[#4ADE80]"
+            >
+              Agresif (8)
+            </button>
+            <span className="ml-1 text-xs font-mono-num text-[#A1A1AA]">
+              {profile.sponsorCategories.length}/8
+            </span>
+          </div>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {ALL_CATEGORIES.map((cat) => {
@@ -288,6 +324,36 @@ export const ExtensionsDeck: React.FC<ExtensionsDeckProps> = ({ profile, onUpdat
           </div>
         </div>
       </div>
+
+      {/* App Version & In-App Update Check */}
+      {onCheckUpdate && (
+        <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#18181C] border border-[#26262C] flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5 text-[var(--primary)]" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-white">VeloTube v{APP_VERSION}</p>
+              <p className="text-xs text-[#A1A1AA]">
+                {updateAvailableTag
+                  ? `Pembaruan ${updateAvailableTag} tersedia di GitHub Releases`
+                  : 'Cek rilis APK terbaru langsung dari aplikasi'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCheckUpdate}
+            className={`h-9 px-3.5 rounded-xl text-xs font-semibold transition-colors shrink-0 ${
+              updateAvailableTag
+                ? 'bg-[#16A34A] hover:bg-[#15803D] text-white'
+                : 'bg-[#18181C] hover:bg-[#222228] border border-[#26262C] text-[#F4F4F5]'
+            }`}
+          >
+            {updateAvailableTag ? `Perbarui ke ${updateAvailableTag}` : 'Cek Update'}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

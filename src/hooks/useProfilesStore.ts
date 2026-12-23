@@ -32,12 +32,17 @@ import {
   reportFirestoreError,
 } from '../lib/firebase';
 import {
+  addVideoToYouTubePlaylist,
+  createYouTubePlaylist,
+  extractYouTubePlaylistId,
   fetchYouTubeAccountData,
   getYouTubeVideoRating,
   mergeSyncedPlaylists,
   mergeSyncedSubscriptions,
   postYouTubeComment,
   rateYouTubeVideo,
+  removeVideoFromYouTubePlaylist,
+  replyToYouTubeComment,
   subscribeYouTubeChannel,
   unsubscribeYouTubeChannel,
   YOUTUBE_FULL_SCOPE,
@@ -992,6 +997,38 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     [acquireYouTubeAccessToken, onNotify]
   );
 
+  const replyToComment = useCallback(
+    async (parentId: string, text: string): Promise<YouTubeComment | null> => {
+      const clean = text.trim();
+      if (!clean || !parentId.trim()) return null;
+      try {
+        const token = await acquireYouTubeAccessToken(false);
+        if (!token) {
+          onNotify?.('Masuk & izinkan akses YouTube untuk membalas komentar');
+          return null;
+        }
+        const reply = await replyToYouTubeComment(token, parentId, clean);
+        onNotify?.('Balasan berhasil dikirim ke YouTube');
+        return reply;
+      } catch (err) {
+        if (err instanceof YouTubeApiSyncError) {
+          if (err.code === 'UNAUTHORIZED') {
+            youtubeTokenRef.current = null;
+            setYoutubeConnected(false);
+          }
+          onNotify?.(err.message);
+          return null;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.toLowerCase().includes('cancel')) {
+          onNotify?.('Gagal mengirim balasan ke YouTube');
+        }
+        return null;
+      }
+    },
+    [acquireYouTubeAccessToken, onNotify]
+  );
+
   const switchProfile = useCallback(
     (profileId: string) => {
       const target = state.profiles.find((p) => p.id === profileId);
@@ -1558,6 +1595,35 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
 
       onNotify?.(exists ? `Dihapus dari ${targetPl.name}` : `Disimpan ke ${targetPl.name}`);
 
+      // 2-Way YouTube Sync for synced YouTube playlists & Disukai (YouTube)
+      const ytPlaylistId = extractYouTubePlaylistId(targetPl.id);
+      if (targetPl.id === 'yt-liked-videos' || ytPlaylistId) {
+        const token = await acquireYouTubeAccessToken(true).catch(() => null);
+        if (token) {
+          try {
+            if (targetPl.id === 'yt-liked-videos') {
+              await rateYouTubeVideo(token, video.videoId, exists ? 'none' : 'like');
+            } else if (ytPlaylistId) {
+              if (exists) {
+                await removeVideoFromYouTubePlaylist(token, ytPlaylistId, video.videoId);
+              } else {
+                await addVideoToYouTubePlaylist(token, ytPlaylistId, video.videoId);
+              }
+            }
+            onNotify?.(
+              exists
+                ? `Dihapus dari ${targetPl.name} (tersinkron ke YouTube)`
+                : `Disimpan ke ${targetPl.name} (tersinkron ke YouTube)`
+            );
+          } catch (err) {
+            if (err instanceof YouTubeApiSyncError && err.code === 'UNAUTHORIZED') {
+              youtubeTokenRef.current = null;
+              setYoutubeConnected(false);
+            }
+          }
+        }
+      }
+
       if (user) {
         const colPath = `users/${user.uid}/profiles/${profileId}/playlists`;
         const ref = doc(db, colPath, sanitizeId(targetPl.id));
@@ -1581,7 +1647,7 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         }
       }
     },
-    [activeProfile.id, user, onNotify, notifySyncError]
+    [activeProfile.id, user, onNotify, notifySyncError, acquireYouTubeAccessToken]
   );
 
   const createPlaylist = useCallback(
@@ -1589,7 +1655,24 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       const cleanName = name.trim().slice(0, 80);
       if (!cleanName) return;
       const profileId = activeProfile.id;
-      const id = sanitizeId(`pl-${Date.now()}`);
+      let id = sanitizeId(`pl-${Date.now()}`);
+      let syncedToYouTube = false;
+
+      // If YouTube token is already active, create the playlist on YouTube too for 2-way sync
+      const token = await acquireYouTubeAccessToken(true).catch(() => null);
+      if (token) {
+        try {
+          const createdYt = await createYouTubePlaylist(token, cleanName);
+          id = createdYt.localId;
+          syncedToYouTube = true;
+        } catch (err) {
+          if (err instanceof YouTubeApiSyncError && err.code === 'UNAUTHORIZED') {
+            youtubeTokenRef.current = null;
+            setYoutubeConnected(false);
+          }
+        }
+      }
+
       const newPl: ProfilePlaylist = { id, name: cleanName, isWatchLater: false, items: [] };
 
       setState((prev) => {
@@ -1602,7 +1685,11 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           },
         };
       });
-      onNotify?.(`Playlist "${cleanName}" dibuat`);
+      onNotify?.(
+        syncedToYouTube
+          ? `Playlist "${cleanName}" dibuat & tersinkron ke YouTube`
+          : `Playlist "${cleanName}" dibuat`
+      );
 
       if (user) {
         const colPath = `users/${user.uid}/profiles/${profileId}/playlists`;
@@ -1621,7 +1708,7 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         }
       }
     },
-    [activeProfile.id, user, onNotify, notifySyncError]
+    [activeProfile.id, user, onNotify, notifySyncError, acquireYouTubeAccessToken]
   );
 
   const deletePlaylist = useCallback(
@@ -1918,6 +2005,7 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     rateVideo,
     loadVideoRating,
     postComment,
+    replyToComment,
     logout,
     switchProfile,
     toggleCompactRail,

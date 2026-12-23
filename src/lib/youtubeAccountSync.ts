@@ -542,3 +542,135 @@ export async function unsubscribeYouTubeChannel(
     fetchImpl
   );
 }
+
+export function extractYouTubePlaylistId(localPlaylistId: string): string | null {
+  if (!localPlaylistId || !localPlaylistId.startsWith('yt-')) return null;
+  if (localPlaylistId === 'yt-liked-videos') return null;
+  const raw = localPlaylistId.slice(3).trim();
+  if (!raw || raw.length < 10) return null;
+  return raw;
+}
+
+export async function createYouTubePlaylist(
+  accessToken: string,
+  title: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ localId: string; youtubeId: string; name: string }> {
+  const cleanTitle = title.trim().slice(0, 80);
+  if (!cleanTitle) {
+    throw new YouTubeApiSyncError('NETWORK', 'Nama playlist tidak boleh kosong');
+  }
+  const res = await sendYouTubeMutation<{ id?: string; snippet?: { title?: string } }>(
+    '/playlists?part=snippet,status',
+    accessToken,
+    'POST',
+    {
+      snippet: {
+        title: cleanTitle,
+        description: 'Dibuat lewat VeloTube',
+      },
+      status: {
+        privacyStatus: 'private',
+      },
+    },
+    fetchImpl
+  );
+  const ytId = res?.id?.trim();
+  if (!ytId) {
+    throw new YouTubeApiSyncError('NETWORK', 'Gagal membuat playlist di YouTube');
+  }
+  return {
+    localId: `yt-${sanitizePlaylistId(ytId)}`,
+    youtubeId: ytId,
+    name: res?.snippet?.title?.trim() || cleanTitle,
+  };
+}
+
+export async function addVideoToYouTubePlaylist(
+  accessToken: string,
+  youtubePlaylistId: string,
+  videoId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  await sendYouTubeMutation(
+    '/playlistItems?part=snippet',
+    accessToken,
+    'POST',
+    {
+      snippet: {
+        playlistId: youtubePlaylistId,
+        resourceId: {
+          kind: 'youtube#video',
+          videoId,
+        },
+      },
+    },
+    fetchImpl
+  );
+}
+
+export async function removeVideoFromYouTubePlaylist(
+  accessToken: string,
+  youtubePlaylistId: string,
+  videoId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  const list = await fetchYouTubeJson<{ items?: Array<{ id?: string }> }>(
+    `/playlistItems?part=id&playlistId=${encodeURIComponent(youtubePlaylistId)}&videoId=${encodeURIComponent(videoId)}&maxResults=1`,
+    accessToken,
+    fetchImpl
+  );
+  const itemId = list.items?.[0]?.id;
+  if (!itemId) return;
+  await sendYouTubeMutation(
+    `/playlistItems?id=${encodeURIComponent(itemId)}`,
+    accessToken,
+    'DELETE',
+    undefined,
+    fetchImpl
+  );
+}
+
+export async function replyToYouTubeComment(
+  accessToken: string,
+  parentId: string,
+  text: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<YouTubeComment> {
+  const cleanText = text.trim().slice(0, 1000);
+  if (!cleanText || !parentId.trim()) {
+    throw new YouTubeApiSyncError('NETWORK', 'Balasan komentar tidak boleh kosong');
+  }
+  const res = await sendYouTubeMutation<{
+    id?: string;
+    snippet?: {
+      authorDisplayName?: string;
+      authorProfileImageUrl?: string;
+      textOriginal?: string;
+      likeCount?: number;
+    };
+  }>(
+    '/comments?part=snippet',
+    accessToken,
+    'POST',
+    {
+      snippet: {
+        parentId: parentId.trim(),
+        textOriginal: cleanText,
+      },
+    },
+    fetchImpl
+  );
+
+  const snip = res?.snippet;
+  return {
+    id: res?.id || `yt-r-${Date.now()}`,
+    author: snip?.authorDisplayName || 'Anda',
+    avatar: snip?.authorProfileImageUrl || '',
+    text: snip?.textOriginal || cleanText,
+    likes: Number(snip?.likeCount || 0),
+    published: 'Baru saja',
+    verified: false,
+    pinned: false,
+  };
+}

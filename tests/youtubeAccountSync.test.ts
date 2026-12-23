@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addVideoToYouTubePlaylist,
+  createYouTubePlaylist,
+  extractYouTubePlaylistId,
   fetchYouTubeAccountData,
   formatDurationSeconds,
   getYouTubeVideoRating,
@@ -9,6 +12,8 @@ import {
   parseIsoDurationToSeconds,
   postYouTubeComment,
   rateYouTubeVideo,
+  removeVideoFromYouTubePlaylist,
+  replyToYouTubeComment,
   subscribeYouTubeChannel,
   unsubscribeYouTubeChannel,
   YouTubeApiSyncError,
@@ -247,5 +252,60 @@ describe('youtubeAccountSync helpers', () => {
     assert.equal(calls[1].method, 'GET');
     assert.equal(calls[2].method, 'DELETE');
     assert.ok(calls[2].url.includes('id=sub_abc_999'));
+  });
+
+  it('creates YouTube playlists, adds/removes items, and replies to comments', async () => {
+    assert.equal(extractYouTubePlaylistId('yt-PL1234567890abcd'), 'PL1234567890abcd');
+    assert.equal(extractYouTubePlaylistId('yt-liked-videos'), null);
+    assert.equal(extractYouTubePlaylistId('watch-later'), null);
+
+    const calls: Array<{ url: string; method: string }> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      calls.push({ url, method });
+
+      if (method === 'POST' && url.includes('/playlists?part=snippet,status')) {
+        return new Response(
+          JSON.stringify({ id: 'PL_CREATED_12345', snippet: { title: 'Favorit Baru' } }),
+          { status: 200 }
+        );
+      }
+      if (method === 'POST' && url.includes('/playlistItems?part=snippet')) {
+        return new Response(JSON.stringify({ id: 'PLI_ADDED_1' }), { status: 200 });
+      }
+      if (method === 'GET' && url.includes('/playlistItems?part=id')) {
+        return new Response(JSON.stringify({ items: [{ id: 'PLI_ADDED_1' }] }), { status: 200 });
+      }
+      if (method === 'DELETE' && url.includes('/playlistItems?id=PLI_ADDED_1')) {
+        return new Response(null, { status: 204 });
+      }
+      if (method === 'POST' && url.includes('/comments?part=snippet')) {
+        return new Response(
+          JSON.stringify({
+            id: 'UgxReply999',
+            snippet: {
+              authorDisplayName: 'Bagas',
+              textOriginal: 'Setuju banget!',
+              likeCount: 0,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const createdPl = await createYouTubePlaylist('tok', 'Favorit Baru', fakeFetch);
+    assert.equal(createdPl.youtubeId, 'PL_CREATED_12345');
+    assert.equal(createdPl.localId, 'yt-PL_CREATED_12345');
+
+    await addVideoToYouTubePlaylist('tok', 'PL_CREATED_12345', 'dQw4w9WgXcQ', fakeFetch);
+    await removeVideoFromYouTubePlaylist('tok', 'PL_CREATED_12345', 'dQw4w9WgXcQ', fakeFetch);
+    assert.equal(calls.filter((c) => c.method === 'DELETE').length, 1);
+
+    const reply = await replyToYouTubeComment('tok', 'UgxParent1', '  Setuju banget! ', fakeFetch);
+    assert.equal(reply.id, 'UgxReply999');
+    assert.equal(reply.text, 'Setuju banget!');
   });
 });

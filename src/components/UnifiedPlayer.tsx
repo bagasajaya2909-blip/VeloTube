@@ -20,7 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { VISUAL_ASSETS } from '../lib/assets';
-import { enterNativePip, syncNativePlaybackState } from '../lib/nativePlayerBridge';
+import {
+  enterNativePip,
+  getNativeBrightness,
+  getNativeVolume,
+  setNativeBrightness,
+  setNativeVolume,
+  syncNativePlaybackState,
+} from '../lib/nativePlayerBridge';
 import { formatTime, SPONSOR_CATEGORY_META } from '../lib/youtubeApi';
 import type { SponsorSegment, SubtitleTrack, VideoItem, VideoQualityOption } from '../types';
 
@@ -160,6 +167,8 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const [streamFailed, setStreamFailed] = useState(false);
     const [selectedQualityUrl, setSelectedQualityUrl] = useState<string | null>(null);
     const [ccEnabled, setCcEnabled] = useState(false);
+    const [selectedCcLang, setSelectedCcLang] = useState<string>('id');
+    const [showCcMenu, setShowCcMenu] = useState(false);
     const [volume, setVolume] = useState(100);
     const [brightness, setBrightness] = useState(100);
     const [showQualityMenu, setShowQualityMenu] = useState(false);
@@ -175,10 +184,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const [duration, setDuration] = useState(video.durationSec || 0);
     const [lastSkipped, setLastSkipped] = useState<SponsorSegment | null>(null);
     const [gestureFeedback, setGestureFeedback] = useState<{ side: 'left' | 'right'; text: string } | null>(null);
+    const [swipeHud, setSwipeHud] = useState<{ kind: 'brightness' | 'volume'; value: number } | null>(null);
 
     const stageContainerRef = useRef<HTMLDivElement | null>(null);
     const qualityMenuRef = useRef<HTMLDivElement | null>(null);
     const sleepMenuRef = useRef<HTMLDivElement | null>(null);
+    const ccMenuRef = useRef<HTMLDivElement | null>(null);
     const htmlVideoRef = useRef<HTMLVideoElement | null>(null);
     const ytHostRef = useRef<HTMLDivElement | null>(null);
     const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
@@ -187,9 +198,18 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const lastSyncReportRef = useRef(0);
     const skipToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const gestureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const swipeHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const wasHolding2xRef = useRef(false);
     const lastTapRef = useRef<{ side: 'left' | 'right'; at: number }>({ side: 'left', at: 0 });
+    const touchSwipeRef = useRef<{
+      side: 'left' | 'right';
+      startX: number;
+      startY: number;
+      startVal: number;
+      dragging: boolean;
+    } | null>(null);
+    const miniTouchYRef = useRef<number | null>(null);
     const pendingResumeSecRef = useRef<number | null>(null);
     const initialStartSecRef = useRef(initialStartSec);
     initialStartSecRef.current = initialStartSec;
@@ -309,8 +329,8 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     }, [useDirectStream]);
 
     const applyVolume = useCallback(
-      (nextVol: number) => {
-        const clamped = Math.max(0, Math.min(100, nextVol));
+      (nextVol: number, syncNative = false) => {
+        const clamped = Math.max(0, Math.min(100, Math.round(nextVol)));
         setVolume(clamped);
         setIsMuted(clamped === 0);
         if (useDirectStream && htmlVideoRef.current) {
@@ -321,13 +341,22 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
           if (clamped === 0) ytPlayerRef.current.mute();
           else ytPlayerRef.current.unMute();
         }
+        if (syncNative) {
+          void setNativeVolume(clamped);
+        }
       },
       [useDirectStream]
     );
 
+    const applyBrightness = useCallback((nextVal: number) => {
+      const clamped = Math.max(20, Math.min(135, Math.round(nextVal)));
+      setBrightness(clamped);
+      void setNativeBrightness(Math.min(100, clamped));
+    }, []);
+
     const toggleMute = useCallback(() => {
       if (isMuted || volume === 0) {
-        applyVolume(volume === 0 ? 80 : volume);
+        applyVolume(volume === 0 ? 80 : volume, true);
         if (useDirectStream && htmlVideoRef.current) htmlVideoRef.current.muted = false;
         if (ytPlayerRef.current && ytReadyRef.current) ytPlayerRef.current.unMute();
         setIsMuted(false);
@@ -338,14 +367,25 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       }
     }, [isMuted, volume, applyVolume, useDirectStream]);
 
-    const toggleSubtitles = useCallback(() => {
-      setCcEnabled((prev) => {
-        const next = !prev;
-        if (!useDirectStream && ytPlayerRef.current && ytReadyRef.current) {
+    const applySubtitleChoice = useCallback(
+      (langCode: string | null) => {
+        const enabled = langCode !== null;
+        setCcEnabled(enabled);
+        if (langCode) setSelectedCcLang(langCode);
+        setShowCcMenu(false);
+
+        if (useDirectStream && htmlVideoRef.current) {
+          const tracks = htmlVideoRef.current.textTracks;
+          for (let i = 0; i < tracks.length; i++) {
+            tracks[i].mode = enabled && (!langCode || tracks[i].language === langCode || i === 0)
+              ? 'showing'
+              : 'disabled';
+          }
+        } else if (ytPlayerRef.current && ytReadyRef.current) {
           try {
-            if (next) {
+            if (enabled) {
               ytPlayerRef.current.loadModule?.('captions');
-              ytPlayerRef.current.setOption?.('captions', 'track', { languageCode: 'id' });
+              ytPlayerRef.current.setOption?.('captions', 'track', { languageCode: langCode || 'id' });
             } else {
               ytPlayerRef.current.unloadModule?.('captions');
             }
@@ -353,9 +393,9 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
             // ignore unsupported YT caption command
           }
         }
-        return next;
-      });
-    }, [useDirectStream]);
+      },
+      [useDirectStream]
+    );
 
     const handleFullscreen = () => {
       const el = stageContainerRef.current;
@@ -367,7 +407,11 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       }
     };
 
-    // Android YouTube Double-Tap Gesture (-10s left / +10s right) + Long-Press 2x Speed
+    // Android YouTube Touch Gestures:
+    // - Vertical swipe left = Brightness (native + CSS)
+    // - Vertical swipe right = Volume (native + player)
+    // - Double-tap left/right = -10s / +10s
+    // - Long-press = 2x Speed
     const applyPlayerRate = useCallback(
       (rate: number) => {
         if (useDirectStream && htmlVideoRef.current) {
@@ -390,7 +434,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
         wasHolding2xRef.current = true;
         setIsHolding2x(true);
         applyPlayerRate(2);
-      }, 360);
+      }, 380);
     }, [applyPlayerRate]);
 
     const endHold2x = useCallback(() => {
@@ -422,12 +466,90 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       }
     };
 
+    const handleEdgeTouchStart = (side: 'left' | 'right', e: React.TouchEvent<HTMLDivElement>) => {
+      const t = e.touches[0];
+      if (!t) return;
+      touchSwipeRef.current = {
+        side,
+        startX: t.clientX,
+        startY: t.clientY,
+        startVal: side === 'left' ? brightness : volume,
+        dragging: false,
+      };
+      startHold2x();
+    };
+
+    const handleEdgeTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = touchSwipeRef.current;
+      const t = e.touches[0];
+      if (!state || !t) return;
+
+      const dx = t.clientX - state.startX;
+      const dy = state.startY - t.clientY; // positive when swiping UP
+      if (!state.dragging) {
+        if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+          state.dragging = true;
+          endHold2x();
+        } else if (Math.abs(dx) > 14) {
+          endHold2x();
+          return;
+        } else {
+          return;
+        }
+      }
+
+      const delta = Math.round(dy / 1.8);
+      if (state.side === 'left') {
+        const next = Math.max(20, Math.min(135, state.startVal + delta));
+        applyBrightness(next);
+        setSwipeHud({ kind: 'brightness', value: Math.min(100, Math.round((next / 135) * 100)) });
+      } else {
+        const next = Math.max(0, Math.min(100, state.startVal + delta));
+        applyVolume(next, true);
+        setSwipeHud({ kind: 'volume', value: next });
+      }
+
+      if (swipeHudTimerRef.current) clearTimeout(swipeHudTimerRef.current);
+      swipeHudTimerRef.current = setTimeout(() => setSwipeHud(null), 800);
+    };
+
+    const handleEdgeTouchEnd = (side: 'left' | 'right') => {
+      const wasDragging = Boolean(touchSwipeRef.current?.dragging);
+      touchSwipeRef.current = null;
+      endHold2x();
+      if (!wasDragging) {
+        handleGestureTap(side);
+      }
+    };
+
     const handleNativePip = useCallback(async () => {
       const ok = await enterNativePip(htmlVideoRef.current);
       if (!ok) {
         onNotify?.('Picture-in-Picture hanya tersedia saat video diputar');
       }
     }, [onNotify]);
+
+    // Read initial native Android brightness & media volume once on mount
+    useEffect(() => {
+      void getNativeBrightness().then((val) => {
+        if (val !== null) setBrightness(Math.max(25, Math.min(100, val)));
+      });
+      void getNativeVolume().then((val) => {
+        if (val !== null) setVolume(val);
+      });
+    }, []);
+
+    // Dismiss CC menu on outside click
+    useEffect(() => {
+      if (!showCcMenu) return;
+      const onPointerDown = (e: MouseEvent) => {
+        if (ccMenuRef.current && !ccMenuRef.current.contains(e.target as Node)) {
+          setShowCcMenu(false);
+        }
+      };
+      document.addEventListener('mousedown', onPointerDown);
+      return () => document.removeEventListener('mousedown', onPointerDown);
+    }, [showCcMenu]);
 
     // Sync native Android PiP / Background Audio state
     useEffect(() => {
@@ -438,10 +560,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       });
     }, [isPlaying, isMini, audioMode]);
 
-    // Clean up native playing state when unmounted
+    // Clean up native playing state & restore system brightness when unmounted
     useEffect(() => {
       return () => {
         if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+        if (swipeHudTimerRef.current) clearTimeout(swipeHudTimerRef.current);
+        void setNativeBrightness(-1);
         void syncNativePlaybackState({ playing: false, watchVisible: false, audioMode: false });
       };
     }, []);
@@ -752,16 +876,48 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
 
     return (
       <div
-        className={
+        onTouchStart={
           isMini
-            ? 'fixed bottom-[76px] lg:bottom-5 right-3 sm:right-5 z-40 w-[300px] sm:w-[348px] rounded-2xl bg-[#121215] border border-[#26262C] shadow-2xl shadow-black/80 overflow-hidden transition-transform duration-200'
-            : 'relative w-full'
+            ? (e) => {
+                miniTouchYRef.current = e.touches[0]?.clientY ?? null;
+              }
+            : undefined
+        }
+        onTouchEnd={
+          isMini
+            ? (e) => {
+                const startY = miniTouchYRef.current;
+                const endY = e.changedTouches[0]?.clientY ?? null;
+                miniTouchYRef.current = null;
+                if (startY === null || endY === null) return;
+                const dy = endY - startY;
+                if (dy > 55) onCloseMini();
+                else if (dy < -45) onExpandFromMini();
+              }
+            : undefined
+        }
+        className={
+          isNativePip
+            ? 'fixed inset-0 z-50 w-screen h-screen bg-black'
+            : isMini
+              ? 'fixed bottom-[76px] lg:bottom-5 right-3 sm:right-5 z-40 w-[300px] sm:w-[348px] rounded-2xl bg-[#121215] border border-[#26262C] shadow-2xl shadow-black/80 overflow-hidden transition-transform duration-200'
+              : 'relative isolate w-full'
         }
       >
-        {!isMini && ambilightEnabled && (
+        {/* Thin top progress indicator on Mini-Player */}
+        {isMini && !isNativePip && (
+          <div className="h-[2.5px] w-full bg-[#26262C]">
+            <div
+              className="h-full bg-[var(--primary)] transition-[width] duration-200"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        )}
+
+        {!isMini && !isNativePip && ambilightEnabled && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -inset-4 -z-10 rounded-3xl opacity-30 blur-3xl transition-opacity duration-500"
+            className="pointer-events-none absolute -inset-4 z-0 rounded-3xl opacity-45 blur-3xl scale-105 transition-opacity duration-500"
             style={{
               backgroundImage: `url(${video.thumbnail})`,
               backgroundSize: 'cover',
@@ -773,8 +929,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
         {/* Main 16:9 Stage Frame */}
         <div
           ref={stageContainerRef}
-          className={`relative w-full aspect-video bg-black overflow-hidden ${
-            isMini ? '' : 'rounded-xl sm:rounded-2xl border border-[#26262C]/80'
+          className={`relative z-10 w-full bg-black overflow-hidden ${
+            isNativePip
+              ? 'h-full'
+              : isMini
+                ? 'aspect-video'
+                : 'aspect-video rounded-xl sm:rounded-2xl border border-[#26262C]/80'
           }`}
         >
           {/* Underlying Media Engine with Brightness Filter */}
@@ -789,7 +949,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                 poster={video.thumbnail}
                 autoPlay
                 playsInline
-                controls={!isMini}
+                controls={!isMini && !isNativePip}
                 loop={loopVideo}
                 crossOrigin={ccEnabled && subtitles.length > 0 ? 'anonymous' : undefined}
                 onLoadedMetadata={(e) => {
@@ -825,14 +985,14 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                 className="w-full h-full object-contain bg-black"
               >
                 {ccEnabled &&
-                  subtitles.slice(0, 3).map((sub, i) => (
+                  subtitles.slice(0, 6).map((sub, i) => (
                     <track
                       key={sub.code + i}
                       kind="subtitles"
                       srcLang={sub.code}
                       label={sub.name}
                       src={sub.url}
-                      default={i === 0}
+                      default={sub.code === selectedCcLang || (i === 0 && !subtitles.some((s) => s.code === selectedCcLang))}
                     />
                   ))}
               </video>
@@ -841,36 +1001,65 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
             )}
           </div>
 
-          {/* Mobile Touch Double-Tap (-10s/+10s) & Long-Press (2x Speed) Gesture Zones */}
+          {/* Mobile Touch Gesture Zones: Swipe Left=Brightness, Swipe Right=Volume, Double-Tap=±10s, Long-Press=2x */}
           {!isMini && !isNativePip && !audioMode && (
             <>
               <div
-                onTouchStart={startHold2x}
-                onTouchEnd={() => {
+                onTouchStart={(e) => handleEdgeTouchStart('left', e)}
+                onTouchMove={handleEdgeTouchMove}
+                onTouchEnd={() => handleEdgeTouchEnd('left')}
+                onTouchCancel={() => {
+                  touchSwipeRef.current = null;
                   endHold2x();
-                  handleGestureTap('left');
                 }}
-                onTouchCancel={endHold2x}
                 onMouseDown={startHold2x}
                 onMouseUp={endHold2x}
                 onMouseLeave={endHold2x}
                 aria-hidden="true"
-                className="absolute left-0 top-12 bottom-16 w-[22%] z-10"
+                className="absolute left-0 top-12 bottom-16 w-[24%] z-10 touch-none"
               />
               <div
-                onTouchStart={startHold2x}
-                onTouchEnd={() => {
+                onTouchStart={(e) => handleEdgeTouchStart('right', e)}
+                onTouchMove={handleEdgeTouchMove}
+                onTouchEnd={() => handleEdgeTouchEnd('right')}
+                onTouchCancel={() => {
+                  touchSwipeRef.current = null;
                   endHold2x();
-                  handleGestureTap('right');
                 }}
-                onTouchCancel={endHold2x}
                 onMouseDown={startHold2x}
                 onMouseUp={endHold2x}
                 onMouseLeave={endHold2x}
                 aria-hidden="true"
-                className="absolute right-0 top-12 bottom-16 w-[22%] z-10"
+                className="absolute right-0 top-12 bottom-16 w-[24%] z-10 touch-none"
               />
             </>
+          )}
+
+          {/* Swipe Brightness / Volume HUD Indicator */}
+          {swipeHud && (
+            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 px-4 py-3 rounded-2xl bg-black/85 border border-white/15 backdrop-blur-md text-white flex flex-col items-center gap-2 min-w-[124px] shadow-2xl">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                {swipeHud.kind === 'brightness' ? (
+                  <Sun className="w-4 h-4 text-[#FBBF24]" />
+                ) : swipeHud.value === 0 ? (
+                  <VolumeX className="w-4 h-4 text-[var(--primary)]" />
+                ) : (
+                  <Volume2 className="w-4 h-4 text-[var(--primary)]" />
+                )}
+                <span className="font-mono-num">{swipeHud.value}%</span>
+              </div>
+              <div className="w-24 h-1.5 rounded-full bg-white/20 overflow-hidden">
+                <div
+                  className={`h-full transition-[width] duration-75 ${
+                    swipeHud.kind === 'brightness' ? 'bg-[#FBBF24]' : 'bg-[var(--primary)]'
+                  }`}
+                  style={{ width: `${Math.max(0, Math.min(100, swipeHud.value))}%` }}
+                />
+              </div>
+              <span className="text-[10px] text-[#A1A1AA]">
+                {swipeHud.kind === 'brightness' ? 'Kecerahan' : 'Volume'}
+              </span>
+            </div>
           )}
 
           {/* Long-Press 2x Speed Pill Indicator (YouTube style) */}
@@ -1171,20 +1360,61 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                   Autoplay {autoplayNext ? 'ON' : 'OFF'}
                 </button>
 
-                {/* CC / Subtitles Toggle */}
-                <button
-                  type="button"
-                  onClick={toggleSubtitles}
-                  title="Subtitle / CC"
-                  className={`h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
-                    ccEnabled
-                      ? 'bg-[var(--primary)]/20 text-white border border-[var(--primary)]/50'
-                      : 'hover:bg-[#18181C] text-[#A1A1AA] hover:text-white'
-                  }`}
-                >
-                  <Subtitles className="w-3.5 h-3.5" />
-                  <span>CC</span>
-                </button>
+                {/* CC / Subtitles Language Picker */}
+                <div ref={ccMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowCcMenu((v) => !v)}
+                    title="Subtitle / CC"
+                    className={`h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
+                      ccEnabled
+                        ? 'bg-[var(--primary)]/20 text-white border border-[var(--primary)]/50'
+                        : 'hover:bg-[#18181C] text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    <Subtitles className="w-3.5 h-3.5" />
+                    <span>{ccEnabled ? selectedCcLang.toUpperCase() : 'CC'}</span>
+                  </button>
+                  {showCcMenu && (
+                    <div className="absolute right-0 bottom-9 w-40 rounded-xl bg-[#121215] border border-[#26262C] shadow-2xl p-1.5 z-30 space-y-0.5 max-h-52 overflow-y-auto">
+                      <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
+                        Subtitle / CC
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => applySubtitleChoice(null)}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors ${
+                          !ccEnabled
+                            ? 'bg-[var(--primary)] text-white'
+                            : 'text-[#F4F4F5] hover:bg-[#18181C]'
+                        }`}
+                      >
+                        Mati
+                      </button>
+                      {(subtitles.length > 0
+                        ? subtitles.slice(0, 6).map((s) => ({ code: s.code, label: s.name }))
+                        : [
+                            { code: 'id', label: 'Indonesia (ID)' },
+                            { code: 'en', label: 'English (EN)' },
+                            { code: 'ja', label: '日本語 (JA)' },
+                          ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.code}
+                          type="button"
+                          onClick={() => applySubtitleChoice(opt.code)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs truncate transition-colors ${
+                            ccEnabled && selectedCcLang === opt.code
+                              ? 'bg-[var(--primary)] text-white'
+                              : 'text-[#F4F4F5] hover:bg-[#18181C]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 {/* Quality Selector */}
                 <div ref={qualityMenuRef} className="relative">
@@ -1357,7 +1587,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                     min={0}
                     max={100}
                     value={isMuted ? 0 : volume}
-                    onChange={(e) => applyVolume(Number(e.target.value))}
+                    onChange={(e) => applyVolume(Number(e.target.value), true)}
                     className="flex-1 accent-[var(--primary)] h-1.5 cursor-pointer"
                   />
                   <span className="w-9 text-right font-mono-num text-[11px] text-[#A1A1AA]">
@@ -1368,10 +1598,10 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                   <Sun className="w-4 h-4 text-[#F4F4F5] shrink-0" />
                   <input
                     type="range"
-                    min={45}
+                    min={20}
                     max={135}
                     value={brightness}
-                    onChange={(e) => setBrightness(Number(e.target.value))}
+                    onChange={(e) => applyBrightness(Number(e.target.value))}
                     className="flex-1 accent-[var(--primary)] h-1.5 cursor-pointer"
                   />
                   <span className="w-9 text-right font-mono-num text-[11px] text-[#A1A1AA]">

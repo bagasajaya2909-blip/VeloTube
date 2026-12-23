@@ -5,13 +5,16 @@ import {
   Bookmark,
   Check,
   Clock,
+  CornerDownRight,
   Download,
+  ExternalLink,
   Headphones,
   ListPlus,
   MessageSquare,
   PictureInPicture2,
   Pin,
   Plus,
+  Radio,
   Repeat,
   Send,
   Share2,
@@ -57,6 +60,7 @@ interface WatchDetailsPanelProps {
   onOpenChannel: (channel: ChannelSubscription) => void;
   onRateVideo: (rating: UserVideoRating) => void;
   onPostComment: (text: string) => Promise<boolean>;
+  onReplyComment?: (parentId: string, text: string) => Promise<YouTubeComment | null>;
   onSaveToPlaylist: (playlistId: string, video: VideoItem) => void;
   onCreatePlaylist: (name: string) => void;
   onChangeSpeed: (rate: number) => void;
@@ -99,6 +103,7 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   onOpenChannel,
   onRateVideo,
   onPostComment,
+  onReplyComment,
   onSaveToPlaylist,
   onCreatePlaylist,
   onChangeSpeed,
@@ -122,7 +127,11 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   const [noteDraft, setNoteDraft] = useState('');
   const [commentDraft, setCommentDraft] = useState('');
   const [postingComment, setPostingComment] = useState(false);
-  const [bottomTab, setBottomTab] = useState<'comments' | 'notes'>('comments');
+  const [replyingToId, setReplyingToId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [postingReply, setPostingReply] = useState(false);
+  const [localReplies, setLocalReplies] = useState<Record<string, YouTubeComment[]>>({});
+  const [bottomTab, setBottomTab] = useState<'comments' | 'livechat' | 'notes'>('comments');
   const saveMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -560,6 +569,18 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setBottomTab('livechat')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
+                  bottomTab === 'livechat'
+                    ? 'bg-[#18181C] text-white'
+                    : 'text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5 text-[var(--primary)]" />
+                <span>Live Chat</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setBottomTab('notes')}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
                   bottomTab === 'notes'
@@ -573,7 +594,37 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
             </div>
           </div>
 
-          {bottomTab === 'comments' ? (
+          {bottomTab === 'livechat' ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs text-[#A1A1AA]">
+                <span>Obrolan langsung YouTube untuk video / siaran live ini</span>
+                <a
+                  href={`https://www.youtube.com/live_chat?v=${encodeURIComponent(video.videoId)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[var(--primary)] hover:underline shrink-0"
+                >
+                  <span>Buka Penuh</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <div className="w-full h-[380px] rounded-xl overflow-hidden bg-[#09090B] border border-[#26262C]">
+                <iframe
+                  title="YouTube Live Chat"
+                  src={`https://www.youtube.com/live_chat?v=${encodeURIComponent(video.videoId)}&embed_domain=${encodeURIComponent(
+                    typeof window !== 'undefined' && window.location.hostname
+                      ? window.location.hostname
+                      : 'localhost'
+                  )}&dark_theme=1`}
+                  className="w-full h-full border-0"
+                  allow="clipboard-write"
+                />
+              </div>
+              <p className="text-[11px] text-[#71717A]">
+                Live Chat tampil aktif pada video siaran langsung atau tayangan ulang yang mendukung obrolan.
+              </p>
+            </div>
+          ) : bottomTab === 'comments' ? (
             <div className="space-y-4">
               <form
                 onSubmit={async (e) => {
@@ -627,45 +678,124 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
                 </p>
               ) : (
                 <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
-                  {comments.map((c) => (
-                    <div key={c.id} className="flex gap-3">
-                      <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-xs font-semibold text-[#F4F4F5]">
-                        {c.avatar ? (
-                          <img
-                            src={c.avatar}
-                            alt={c.author}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          c.author.slice(0, 1).toUpperCase()
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <span className="font-medium text-[#F4F4F5] truncate">{c.author}</span>
-                          {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0" />}
-                          {c.pinned && <Pin className="w-3 h-3 text-[var(--primary)] shrink-0" />}
-                          {c.published && (
-                            <>
-                              <span aria-hidden="true" className="text-[#71717A]">·</span>
-                              <span className="text-[11px] text-[#71717A] shrink-0">{c.published}</span>
-                            </>
+                  {comments.map((c) => {
+                    const replies = localReplies[c.id] || [];
+                    const isReplying = replyingToId === c.id;
+                    return (
+                      <div key={c.id} className="flex gap-3">
+                        <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-xs font-semibold text-[#F4F4F5]">
+                          {c.avatar ? (
+                            <img
+                              src={c.avatar}
+                              alt={c.author}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            c.author.slice(0, 1).toUpperCase()
                           )}
                         </div>
-                        <p className="text-[13px] leading-relaxed text-[#D4D4D8] whitespace-pre-line break-words">
-                          {c.text}
-                        </p>
-                        {c.likes > 0 && (
-                          <div className="inline-flex items-center gap-1 text-[11px] font-mono-num text-[#A1A1AA] pt-0.5">
-                            <ThumbsUp className="w-3 h-3" />
-                            <span>{formatCompactCount(c.likes)}</span>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <span className="font-medium text-[#F4F4F5] truncate">{c.author}</span>
+                            {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0" />}
+                            {c.pinned && <Pin className="w-3 h-3 text-[var(--primary)] shrink-0" />}
+                            {c.published && (
+                              <>
+                                <span aria-hidden="true" className="text-[#71717A]">·</span>
+                                <span className="text-[11px] text-[#71717A] shrink-0">{c.published}</span>
+                              </>
+                            )}
                           </div>
-                        )}
+                          <p className="text-[13px] leading-relaxed text-[#D4D4D8] whitespace-pre-line break-words">
+                            {c.text}
+                          </p>
+                          <div className="flex items-center gap-3 pt-0.5">
+                            {c.likes > 0 && (
+                              <div className="inline-flex items-center gap-1 text-[11px] font-mono-num text-[#A1A1AA]">
+                                <ThumbsUp className="w-3 h-3" />
+                                <span>{formatCompactCount(c.likes)}</span>
+                              </div>
+                            )}
+                            {onReplyComment && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isReplying) {
+                                    setReplyingToId(null);
+                                    setReplyDraft('');
+                                  } else {
+                                    setReplyingToId(c.id);
+                                    setReplyDraft('');
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A1A1AA] hover:text-white transition-colors"
+                              >
+                                <CornerDownRight className="w-3 h-3" />
+                                <span>Balas</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {isReplying && onReplyComment && (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                if (!replyDraft.trim() || postingReply) return;
+                                setPostingReply(true);
+                                try {
+                                  const created = await onReplyComment(c.id, replyDraft.trim());
+                                  if (created) {
+                                    setLocalReplies((prev) => ({
+                                      ...prev,
+                                      [c.id]: [...(prev[c.id] || []), created],
+                                    }));
+                                    setReplyDraft('');
+                                    setReplyingToId(null);
+                                  }
+                                } finally {
+                                  setPostingReply(false);
+                                }
+                              }}
+                              className="flex gap-1.5 pt-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={replyDraft}
+                                onChange={(e) => setReplyDraft(e.target.value)}
+                                placeholder={`Balas ${c.author}...`}
+                                maxLength={500}
+                                disabled={postingReply}
+                                className="flex-1 min-w-0 h-8 px-2.5 text-xs bg-[#09090B] border border-[#26262C] rounded-lg text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[var(--primary)]"
+                              />
+                              <button
+                                type="submit"
+                                disabled={!replyDraft.trim() || postingReply}
+                                className="h-8 px-3 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] disabled:opacity-50 text-white text-[11px] font-semibold shrink-0"
+                              >
+                                {postingReply ? '...' : 'Balas'}
+                              </button>
+                            </form>
+                          )}
+
+                          {replies.length > 0 && (
+                            <div className="mt-2 pl-3 border-l border-[#26262C] space-y-2">
+                              {replies.map((r) => (
+                                <div key={r.id} className="space-y-0.5">
+                                  <div className="flex items-center gap-1.5 text-[11px]">
+                                    <span className="font-semibold text-[#F4F4F5]">{r.author}</span>
+                                    <span className="text-[#71717A]">· {r.published}</span>
+                                  </div>
+                                  <p className="text-xs text-[#D4D4D8] break-words">{r.text}</p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -8,6 +8,7 @@ import {
   CloudOff,
   Compass,
   Flame,
+  FolderDown,
   History,
   ListVideo,
   LogOut,
@@ -19,6 +20,7 @@ import {
   ShieldCheck,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Tv,
   X,
@@ -26,14 +28,22 @@ import {
 import { ChannelView } from './components/ChannelView';
 import { DownloadModal } from './components/DownloadModal';
 import { ExtensionsDeck } from './components/ExtensionsDeck';
+import { OfflineDownloadsPanel } from './components/OfflineDownloadsPanel';
 import { OfflineBanner, PWAInstallTrigger } from './components/PWAInstallSheet';
 import { ProfileModal } from './components/ProfileModal';
 import { PullToRefresh } from './components/PullToRefresh';
 import { ShortsFeed } from './components/ShortsFeed';
 import { UnifiedPlayer, type UnifiedPlayerHandle } from './components/UnifiedPlayer';
+import { UpdateModal } from './components/UpdateModal';
 import { VideoCard } from './components/VideoCard';
 import { WatchDetailsPanel } from './components/WatchDetailsPanel';
 import { useProfilesStore } from './hooks/useProfilesStore';
+import {
+  checkForAppUpdate,
+  markAutoCheckDone,
+  shouldAutoCheckUpdate,
+  type AppReleaseInfo,
+} from './lib/appUpdater';
 import { HOME_CATEGORIES, VISUAL_ASSETS } from './lib/assets';
 import { applySearchFilters, DEFAULT_SEARCH_FILTERS } from './lib/searchFilters';
 import {
@@ -132,9 +142,47 @@ export default function App() {
   const [subFeedLoading, setSubFeedLoading] = useState(false);
   const [channelUrlDraft, setChannelUrlDraft] = useState('');
 
-  // Playlists view state
+  // Playlists & Offline Downloads view state
+  const [playlistsSubTab, setPlaylistsSubTab] = useState<'playlists' | 'offline'>('playlists');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>('watch-later');
   const [newPlaylistDraft, setNewPlaylistDraft] = useState('');
+
+  // In-App Auto-Update state
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateRelease, setUpdateRelease] = useState<AppReleaseInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
+  const runCheckUpdate = useCallback(async (silent = false) => {
+    if (!silent) {
+      setUpdateModalOpen(true);
+    }
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const info = await checkForAppUpdate();
+      setUpdateRelease(info);
+      markAutoCheckDone();
+      if (info.hasUpdate) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(err instanceof Error ? err.message : 'Gagal memeriksa pembaruan');
+      }
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!shouldAutoCheckUpdate()) return;
+    const timer = setTimeout(() => {
+      void runCheckUpdate(true);
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [runCheckUpdate]);
 
   // Active Watch & Player state
   const [activeVideo, setActiveVideo] = useState<VideoItem | null>(null);
@@ -1230,6 +1278,35 @@ export default function App() {
       </header>
       )}
 
+      {/* Subtle In-App Update Available Banner */}
+      {!isNativePip && updateRelease?.hasUpdate && !updateBannerDismissed && (
+        <div className="bg-[#16A34A]/15 border-b border-[#16A34A]/35 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" />
+            <span className="text-[#F4F4F5] truncate">
+              Pembaruan <strong>{updateRelease.tagName}</strong> tersedia untuk VeloTube!
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="h-7 px-2.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold text-[11px] transition-colors"
+            >
+              Perbarui
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateBannerDismissed(true)}
+              aria-label="Tutup pemberitahuan update"
+              className="w-7 h-7 rounded-lg hover:bg-white/10 text-[#A1A1AA] hover:text-white flex items-center justify-center"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Workspace Container */}
       <div className="flex-1 flex min-h-0">
         {/* Desktop Visual Left Rail (Art Avatars + Icon Navigation + Cloud Auth) */}
@@ -1476,6 +1553,7 @@ export default function App() {
                         }
                         return false;
                       }}
+                      onReplyComment={(parentId, text) => store.replyToComment(parentId, text)}
                       onSaveToPlaylist={store.saveVideoToPlaylist}
                       onCreatePlaylist={store.createPlaylist}
                       onChangeSpeed={(rate) => setPlaybackRate(rate)}
@@ -2031,9 +2109,43 @@ export default function App() {
             </div>
           )}
 
-          {/* VIEW 3: PLAYLISTS & WATCH LATER */}
+          {/* VIEW 3: PLAYLISTS, WATCH LATER & OFFLINE DOWNLOADS */}
           {view === 'playlists' && (
             <div className="mx-auto max-w-[1440px] space-y-5">
+              {/* Sub-tab Switcher: Playlist vs Pustaka Offline */}
+              <div className="flex items-center gap-2">
+                <div className="inline-flex items-center p-1 rounded-xl bg-[#121215] border border-[#26262C]">
+                  <button
+                    type="button"
+                    onClick={() => setPlaylistsSubTab('playlists')}
+                    className={`h-9 px-4 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                      playlistsSubTab === 'playlists'
+                        ? 'bg-[var(--primary)] text-white'
+                        : 'text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    <ListVideo className="w-3.5 h-3.5" />
+                    <span>Playlist ({activeBucket.playlists.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlaylistsSubTab('offline')}
+                    className={`h-9 px-4 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                      playlistsSubTab === 'offline'
+                        ? 'bg-[var(--primary)] text-white'
+                        : 'text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    <FolderDown className="w-3.5 h-3.5" />
+                    <span>Unduhan Offline</span>
+                  </button>
+                </div>
+              </div>
+
+              {playlistsSubTab === 'offline' ? (
+                <OfflineDownloadsPanel onNotify={notify} />
+              ) : (
+                <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
                   {activeBucket.playlists.map((pl) => (
@@ -2218,6 +2330,8 @@ export default function App() {
                   </div>
                 </div>
               )}
+                </>
+              )}
             </div>
           )}
 
@@ -2299,6 +2413,8 @@ export default function App() {
               <ExtensionsDeck
                 profile={activeProfile}
                 onUpdate={store.updateProfileExtensions}
+                onCheckUpdate={() => void runCheckUpdate(false)}
+                updateAvailableTag={updateRelease?.hasUpdate ? updateRelease.tagName : null}
               />
 
               {/* Mobile Cloud Sync & App Install Card */}
@@ -2458,6 +2574,8 @@ export default function App() {
         user={store.user}
         syncing={store.syncing}
         youtubeSyncing={store.youtubeSyncing}
+        updateAvailableTag={updateRelease?.hasUpdate ? updateRelease.tagName : null}
+        onCheckUpdate={() => void runCheckUpdate(false)}
         onSignInGoogle={() => void store.signInWithGoogle()}
         onSyncYouTube={() => void store.syncYouTubeAccount()}
         onLogout={() => void store.logout()}
@@ -2476,6 +2594,17 @@ export default function App() {
         video={activeVideo}
         playback={videoDetail?.playback}
         onClose={() => setDownloadModalOpen(false)}
+        onNotify={notify}
+      />
+
+      {/* In-App Auto-Update Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        release={updateRelease}
+        checking={updateChecking}
+        error={updateError}
+        onCheckAgain={() => void runCheckUpdate(false)}
+        onClose={() => setUpdateModalOpen(false)}
         onNotify={notify}
       />
 
