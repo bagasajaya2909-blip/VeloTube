@@ -576,10 +576,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#09090B] text-[#F4F4F5] flex flex-col">
-      {/* Compact 3-Zone Top Bar (Height 56px, single-line controls) */}
-      <header className="sticky top-0 z-30 h-14 bg-[#09090B]/92 backdrop-blur-md border-b border-[#26262C] px-3 sm:px-5 flex items-center justify-between gap-3 sm:gap-6">
+      {/* Compact 3-Zone Top Bar (Safe-area aware for Android edge-to-edge + single-line controls) */}
+      <header className="sticky top-0 z-30 pt-safe bg-[#09090B]/95 backdrop-blur-md border-b border-[#26262C]">
+        <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-5">
         {/* Zone 1: Brand + Rail Toggle */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={store.toggleCompactRail}
@@ -591,19 +592,20 @@ export default function App() {
           <button
             type="button"
             onClick={() => setView('home')}
+            aria-label="Beranda VeloTube"
             className="flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none"
           >
-            <span className="w-7 h-7 rounded-lg bg-[var(--primary)] flex items-center justify-center shrink-0">
+            <span className="w-8 h-8 sm:w-7 sm:h-7 rounded-lg bg-[var(--primary)] flex items-center justify-center shrink-0">
               <Play className="w-3.5 h-3.5 text-white fill-white ml-0.5" />
             </span>
-            <span className="font-display text-[17px] font-bold tracking-tight text-white">
+            <span className="hidden sm:inline font-display text-[17px] font-bold tracking-tight text-white">
               VeloTube
             </span>
           </button>
         </div>
 
         {/* Zone 2: Unified Search, Live Autocomplete & Smart YouTube Link Omnibox */}
-        <form ref={omniboxRef} onSubmit={handleOmniboxSubmit} className="relative flex-1 max-w-xl">
+        <form ref={omniboxRef} onSubmit={handleOmniboxSubmit} className="relative flex-1 min-w-0 max-w-xl">
           <div className="relative flex items-center">
             <Search className="w-4 h-4 text-[#71717A] absolute left-3.5 pointer-events-none" />
             <input
@@ -627,7 +629,7 @@ export default function App() {
                   setShowSuggestions(false);
                 }
               }}
-              placeholder="Cari YouTube atau tempel link..."
+              placeholder="Cari atau tempel link YouTube..."
               autoComplete="off"
               className="w-full h-10 pl-10 pr-9 rounded-full bg-[#121215] border border-[#26262C] focus:border-[var(--primary)] text-sm text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none transition-colors"
             />
@@ -696,16 +698,23 @@ export default function App() {
           <button
             type="button"
             onClick={() => setProfileModalOpen(true)}
-            title={`Profil aktif: ${activeProfile.name} (Klik untuk ganti)`}
-            className="relative w-10 h-10 rounded-xl overflow-hidden border border-[var(--primary)] shrink-0 transition-transform active:scale-95"
+            title={`Profil aktif: ${activeProfile.name} (Klik untuk ganti / masuk Google)`}
+            className="relative w-10 h-10 rounded-xl border border-[var(--primary)] shrink-0 transition-transform active:scale-95"
           >
             <img
               src={VISUAL_ASSETS.avatars[activeProfile.avatarKey]}
               alt={activeProfile.name}
               referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
+              className="w-full h-full object-cover rounded-[11px]"
             />
+            {store.user && (
+              <span
+                aria-label="Akun Google terhubung"
+                className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#4ADE80] border-2 border-[#09090B]"
+              />
+            )}
           </button>
+        </div>
         </div>
       </header>
 
@@ -1679,11 +1688,15 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Profile Switcher / Editor / JSON Backup Modal & Bottom Sheet */}
+      {/* Profile Switcher / Editor / Google Auth / JSON Backup Modal & Bottom Sheet */}
       <ProfileModal
         open={profileModalOpen}
         profiles={store.profiles}
         activeProfileId={activeProfile.id}
+        user={store.user}
+        syncing={store.syncing}
+        onSignInGoogle={() => void store.signInWithGoogle()}
+        onLogout={() => void store.logout()}
         onClose={() => setProfileModalOpen(false)}
         onSwitch={store.switchProfile}
         onCreate={(input) => void store.createProfile(input)}
@@ -1695,7 +1708,7 @@ export default function App() {
 
       {/* Compact Toast Feedback */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#18181C] border border-[#3F3F46] text-xs font-medium text-[#F4F4F5] shadow-2xl whitespace-nowrap">
+        <div className="fixed toast-safe-top left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#18181C] border border-[#3F3F46] text-xs font-medium text-[#F4F4F5] shadow-2xl max-w-[92vw] text-center">
           {toast}
         </div>
       )}

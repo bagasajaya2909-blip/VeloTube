@@ -42,8 +42,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+}
+
 .pb-safe {
-  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+}
+
+.toast-safe-top {
+  top: calc(4rem + max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px)));
 }
 
 /* Lightweight GPU-only audio mode equalizer animation */

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { SocialLogin } from '@capgo/capacitor-social-login';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -15,7 +23,14 @@ import {
   where,
 } from 'firebase/firestore';
 import { ACCENT_THEMES } from '../lib/assets';
-import { auth, db, googleProvider, OperationType, reportFirestoreError } from '../lib/firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  googleWebClientId,
+  OperationType,
+  reportFirestoreError,
+} from '../lib/firebase';
 import type {
   AccentKey,
   AvatarKey,
@@ -641,11 +656,69 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     return unsub;
   }, [loadCloudBucket, notifySyncError, syncBucketToCloud]);
 
+  const socialLoginInitializedRef = useRef(false);
+
   const signInWithGoogle = useCallback(async () => {
     if (Capacitor.isNativePlatform()) {
-      onNotify?.('Mode APK mandiri aktif · gunakan Ekspor/Impor JSON di Profil untuk backup');
+      if (!googleWebClientId) {
+        onNotify?.('Konfigurasi Google Client ID belum tersedia');
+        return;
+      }
+      try {
+        if (!socialLoginInitializedRef.current) {
+          await SocialLogin.initialize({
+            google: {
+              webClientId: googleWebClientId,
+              mode: 'online',
+              skipAuthOnlyAuthorizationAfterSignIn: true,
+            },
+          });
+          socialLoginInitializedRef.current = true;
+        }
+
+        const res = await SocialLogin.login({
+          provider: 'google',
+          options: {},
+        });
+
+        const idToken =
+          res.result.responseType === 'online' ? res.result.idToken : null;
+        if (!idToken) {
+          onNotify?.('Token Google tidak diterima · coba lagi');
+          return;
+        }
+
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+        onNotify?.('Berhasil masuk dengan Akun Google');
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err || '');
+        const lower = message.toLowerCase();
+        if (
+          lower.includes('cancel') ||
+          lower.includes('user_cancelled') ||
+          lower.includes('dismiss')
+        ) {
+          return;
+        }
+        if (
+          lower.includes('28444') ||
+          lower.includes('developer console') ||
+          lower.includes('developer_error')
+        ) {
+          onNotify?.('SHA-1 APK belum didaftarkan di Firebase Console');
+          return;
+        }
+        if (lower.includes('nocredential') || lower.includes('no credential')) {
+          onNotify?.('Tambahkan akun Google di pengaturan HP terlebih dahulu');
+          return;
+        }
+        console.error('[VeloTube Native Google Sign-In]', err);
+        onNotify?.('Login Google gagal · periksa koneksi atau konfigurasi Firebase');
+      }
       return;
     }
+
     try {
       await signInWithPopup(auth, googleProvider);
       onNotify?.('Terhubung ke Firebase Cloud');
@@ -659,6 +732,9 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
 
   const logout = useCallback(async () => {
     clearAllDebounceTimers();
+    if (Capacitor.isNativePlatform()) {
+      await SocialLogin.logout({ provider: 'google' }).catch(() => undefined);
+    }
     await signOut(auth);
     try {
       localStorage.removeItem(LOCAL_STORAGE_KEY);
