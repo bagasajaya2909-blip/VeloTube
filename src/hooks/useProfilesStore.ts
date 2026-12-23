@@ -33,9 +33,14 @@ import {
 } from '../lib/firebase';
 import {
   fetchYouTubeAccountData,
+  getYouTubeVideoRating,
   mergeSyncedPlaylists,
   mergeSyncedSubscriptions,
-  YOUTUBE_READONLY_SCOPE,
+  postYouTubeComment,
+  rateYouTubeVideo,
+  subscribeYouTubeChannel,
+  unsubscribeYouTubeChannel,
+  YOUTUBE_FULL_SCOPE,
   YouTubeApiSyncError,
 } from '../lib/youtubeAccountSync';
 import type {
@@ -47,8 +52,10 @@ import type {
   ProfilePlaylist,
   SponsorCategory,
   TimestampNote,
+  UserVideoRating,
   VideoItem,
   WatchHistoryEntry,
+  YouTubeComment,
   YouTubeProfile,
 } from '../types';
 
@@ -362,6 +369,9 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
   const [authReady, setAuthReady] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [youtubeSyncing, setYoutubeSyncing] = useState(false);
+  const [youtubeConnected, setYoutubeConnected] = useState(false);
+  const [ratingsMap, setRatingsMap] = useState<Record<string, UserVideoRating>>({});
+  const youtubeTokenRef = useRef<{ token: string; expiresAt: number } | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -751,6 +761,9 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
 
   const logout = useCallback(async () => {
     clearAllDebounceTimers();
+    youtubeTokenRef.current = null;
+    setYoutubeConnected(false);
+    setRatingsMap({});
     if (Capacitor.isNativePlatform()) {
       await SocialLogin.logout({ provider: 'google' }).catch(() => undefined);
     }
@@ -764,16 +777,19 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     onNotify?.('Keluar · Mode lokal bersih aktif');
   }, [clearAllDebounceTimers, onNotify]);
 
-  const syncYouTubeAccount = useCallback(async () => {
-    if (youtubeSyncing) return;
-    setYoutubeSyncing(true);
-    try {
+  const acquireYouTubeAccessToken = useCallback(
+    async (forceRefresh = false): Promise<string | null> => {
+      const cached = youtubeTokenRef.current;
+      if (!forceRefresh && cached && cached.expiresAt > Date.now() + 60_000) {
+        return cached.token;
+      }
+
       let accessToken: string | null = null;
 
       if (Capacitor.isNativePlatform()) {
         if (!googleWebClientId) {
           onNotify?.('Konfigurasi Google Client ID belum tersedia');
-          return;
+          return null;
         }
         if (!socialLoginInitializedRef.current) {
           await SocialLogin.initialize({
@@ -789,8 +805,8 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         const res = await SocialLogin.login({
           provider: 'google',
           options: {
-            scopes: [YOUTUBE_READONLY_SCOPE],
-            forceRefreshToken: true,
+            scopes: [YOUTUBE_FULL_SCOPE],
+            forceRefreshToken: forceRefresh,
           },
         });
 
@@ -802,13 +818,30 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         }
       } else {
         const ytProvider = new GoogleAuthProvider();
-        ytProvider.addScope(YOUTUBE_READONLY_SCOPE);
-        ytProvider.setCustomParameters({ prompt: 'consent select_account' });
+        ytProvider.addScope(YOUTUBE_FULL_SCOPE);
+        ytProvider.setCustomParameters({ prompt: forceRefresh ? 'consent select_account' : 'select_account' });
         const result = await signInWithPopup(auth, ytProvider);
         const cred = GoogleAuthProvider.credentialFromResult(result);
         accessToken = cred?.accessToken || null;
       }
 
+      if (accessToken) {
+        youtubeTokenRef.current = {
+          token: accessToken,
+          expiresAt: Date.now() + 45 * 60 * 1000,
+        };
+        setYoutubeConnected(true);
+      }
+      return accessToken;
+    },
+    [onNotify]
+  );
+
+  const syncYouTubeAccount = useCallback(async () => {
+    if (youtubeSyncing) return;
+    setYoutubeSyncing(true);
+    try {
+      const accessToken = await acquireYouTubeAccessToken(true);
       if (!accessToken) {
         onNotify?.('Token izin YouTube tidak diterima · izinkan akses YouTube lalu coba lagi');
         return;
@@ -849,6 +882,10 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
       );
     } catch (err) {
       if (err instanceof YouTubeApiSyncError) {
+        if (err.code === 'UNAUTHORIZED') {
+          youtubeTokenRef.current = null;
+          setYoutubeConnected(false);
+        }
         onNotify?.(err.message);
         return;
       }
@@ -872,7 +909,88 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     } finally {
       setYoutubeSyncing(false);
     }
-  }, [youtubeSyncing, activeProfile.id, user, syncBucketToCloud, onNotify]);
+  }, [youtubeSyncing, acquireYouTubeAccessToken, activeProfile.id, user, syncBucketToCloud, onNotify]);
+
+  const loadVideoRating = useCallback(async (videoId: string) => {
+    const cached = youtubeTokenRef.current;
+    if (!cached || cached.expiresAt <= Date.now()) return;
+    try {
+      const rating = await getYouTubeVideoRating(cached.token, videoId);
+      setRatingsMap((prev) => ({ ...prev, [videoId]: rating }));
+    } catch {
+      // silent background check
+    }
+  }, []);
+
+  const rateVideo = useCallback(
+    async (videoId: string, rating: UserVideoRating) => {
+      const prevRating = ratingsMap[videoId] || 'none';
+      setRatingsMap((prev) => ({ ...prev, [videoId]: rating }));
+      try {
+        const token = await acquireYouTubeAccessToken(false);
+        if (!token) {
+          setRatingsMap((prev) => ({ ...prev, [videoId]: prevRating }));
+          onNotify?.('Masuk & izinkan akses YouTube untuk menyukai video');
+          return;
+        }
+        await rateYouTubeVideo(token, videoId, rating);
+        onNotify?.(
+          rating === 'like'
+            ? 'Disukai di akun YouTube Anda'
+            : rating === 'dislike'
+              ? 'Ditandai tidak suka di YouTube'
+              : 'Penilaian dihapus dari YouTube'
+        );
+      } catch (err) {
+        setRatingsMap((prev) => ({ ...prev, [videoId]: prevRating }));
+        if (err instanceof YouTubeApiSyncError) {
+          if (err.code === 'UNAUTHORIZED') {
+            youtubeTokenRef.current = null;
+            setYoutubeConnected(false);
+          }
+          onNotify?.(err.message);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.toLowerCase().includes('cancel')) {
+          onNotify?.('Gagal menyinkronkan Like/Dislike ke YouTube');
+        }
+      }
+    },
+    [ratingsMap, acquireYouTubeAccessToken, onNotify]
+  );
+
+  const postComment = useCallback(
+    async (videoId: string, text: string): Promise<YouTubeComment | null> => {
+      const clean = text.trim();
+      if (!clean) return null;
+      try {
+        const token = await acquireYouTubeAccessToken(false);
+        if (!token) {
+          onNotify?.('Masuk & izinkan akses YouTube untuk menulis komentar');
+          return null;
+        }
+        const created = await postYouTubeComment(token, videoId, clean);
+        onNotify?.('Komentar berhasil dikirim ke YouTube');
+        return created;
+      } catch (err) {
+        if (err instanceof YouTubeApiSyncError) {
+          if (err.code === 'UNAUTHORIZED') {
+            youtubeTokenRef.current = null;
+            setYoutubeConnected(false);
+          }
+          onNotify?.(err.message);
+          return null;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.toLowerCase().includes('cancel')) {
+          onNotify?.('Gagal mengirim komentar ke YouTube');
+        }
+        return null;
+      }
+    },
+    [acquireYouTubeAccessToken, onNotify]
+  );
 
   const switchProfile = useCallback(
     (profileId: string) => {
@@ -1379,6 +1497,24 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           notifySyncError(error, exists ? OperationType.DELETE : OperationType.CREATE, `${colPath}/${cleanChannelId}`);
         }
       }
+
+      // 2-Way sync with user's YouTube.com account when YouTube OAuth token is active
+      const cachedYt = youtubeTokenRef.current;
+      if (
+        cachedYt &&
+        cachedYt.expiresAt > Date.now() &&
+        /^UC[a-zA-Z0-9_-]{22}$/.test(cleanChannelId)
+      ) {
+        try {
+          if (exists) {
+            await unsubscribeYouTubeChannel(cachedYt.token, cleanChannelId);
+          } else {
+            await subscribeYouTubeChannel(cachedYt.token, cleanChannelId);
+          }
+        } catch {
+          // keep local/cloud subscription even if YouTube API call fails
+        }
+      }
     },
     [activeProfile.id, activeBucket.subscriptions, user, onNotify, notifySyncError]
   );
@@ -1771,12 +1907,17 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
     authReady,
     syncing,
     youtubeSyncing,
+    youtubeConnected,
+    ratingsMap,
     profiles: state.profiles,
     activeProfile,
     activeBucket,
     compactRail: state.compactRail,
     signInWithGoogle,
     syncYouTubeAccount,
+    rateVideo,
+    loadVideoRating,
+    postComment,
     logout,
     switchProfile,
     toggleCompactRail,

@@ -5,7 +5,9 @@ import {
   Maximize,
   Maximize2,
   Minimize2,
+  Moon,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   Settings2,
@@ -18,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { VISUAL_ASSETS } from '../lib/assets';
+import { enterNativePip, syncNativePlaybackState } from '../lib/nativePlayerBridge';
 import { formatTime, SPONSOR_CATEGORY_META } from '../lib/youtubeApi';
 import type { SponsorSegment, SubtitleTrack, VideoItem, VideoQualityOption } from '../types';
 
@@ -85,6 +88,7 @@ interface UnifiedPlayerProps {
   ambilightEnabled: boolean;
   theaterMode: boolean;
   isMini: boolean;
+  isNativePip?: boolean;
   initialStartSec?: number;
   onExpandFromMini: () => void;
   onCloseMini: () => void;
@@ -95,6 +99,7 @@ interface UnifiedPlayerProps {
   onTimeSync: (currentSec: number, durationSec: number) => void;
   onVideoEnded: () => void;
   onSponsorSkipped: (segment: SponsorSegment, savedSec: number) => void;
+  onNotify?: (msg: string) => void;
 }
 
 let ytApiPromise: Promise<void> | null = null;
@@ -136,6 +141,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       ambilightEnabled,
       theaterMode,
       isMini,
+      isNativePip = false,
       initialStartSec = 0,
       onExpandFromMini,
       onCloseMini,
@@ -146,6 +152,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       onTimeSync,
       onVideoEnded,
       onSponsorSkipped,
+      onNotify,
     },
     ref
   ) => {
@@ -156,7 +163,11 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const [volume, setVolume] = useState(100);
     const [brightness, setBrightness] = useState(100);
     const [showQualityMenu, setShowQualityMenu] = useState(false);
+    const [showSleepMenu, setShowSleepMenu] = useState(false);
     const [showDisplaySliders, setShowDisplaySliders] = useState(false);
+    const [isHolding2x, setIsHolding2x] = useState(false);
+    const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+    const [sleepEndOfVideo, setSleepEndOfVideo] = useState(false);
 
     const [isPlaying, setIsPlaying] = useState(true);
     const [isMuted, setIsMuted] = useState(false);
@@ -167,6 +178,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
 
     const stageContainerRef = useRef<HTMLDivElement | null>(null);
     const qualityMenuRef = useRef<HTMLDivElement | null>(null);
+    const sleepMenuRef = useRef<HTMLDivElement | null>(null);
     const htmlVideoRef = useRef<HTMLVideoElement | null>(null);
     const ytHostRef = useRef<HTMLDivElement | null>(null);
     const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
@@ -175,6 +187,8 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
     const lastSyncReportRef = useRef(0);
     const skipToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const gestureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const wasHolding2xRef = useRef(false);
     const lastTapRef = useRef<{ side: 'left' | 'right'; at: number }>({ side: 'left', at: 0 });
     const pendingResumeSecRef = useRef<number | null>(null);
     const initialStartSecRef = useRef(initialStartSec);
@@ -353,8 +367,48 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
       }
     };
 
-    // Android YouTube Double-Tap Gesture (-10s left / +10s right)
+    // Android YouTube Double-Tap Gesture (-10s left / +10s right) + Long-Press 2x Speed
+    const applyPlayerRate = useCallback(
+      (rate: number) => {
+        if (useDirectStream && htmlVideoRef.current) {
+          htmlVideoRef.current.playbackRate = rate;
+        } else if (ytPlayerRef.current && ytReadyRef.current) {
+          try {
+            ytPlayerRef.current.setPlaybackRate(rate);
+          } catch {
+            // ignore
+          }
+        }
+      },
+      [useDirectStream]
+    );
+
+    const startHold2x = useCallback(() => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      wasHolding2xRef.current = false;
+      holdTimerRef.current = setTimeout(() => {
+        wasHolding2xRef.current = true;
+        setIsHolding2x(true);
+        applyPlayerRate(2);
+      }, 360);
+    }, [applyPlayerRate]);
+
+    const endHold2x = useCallback(() => {
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (wasHolding2xRef.current) {
+        setIsHolding2x(false);
+        applyPlayerRate(latestRef.current.playbackRate);
+      }
+    }, [applyPlayerRate]);
+
     const handleGestureTap = (side: 'left' | 'right') => {
+      if (wasHolding2xRef.current) {
+        wasHolding2xRef.current = false;
+        return;
+      }
       const now = Date.now();
       if (lastTapRef.current.side === side && now - lastTapRef.current.at < 320) {
         const delta = side === 'left' ? -10 : 10;
@@ -367,6 +421,88 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
         lastTapRef.current = { side, at: now };
       }
     };
+
+    const handleNativePip = useCallback(async () => {
+      const ok = await enterNativePip(htmlVideoRef.current);
+      if (!ok) {
+        onNotify?.('Picture-in-Picture hanya tersedia saat video diputar');
+      }
+    }, [onNotify]);
+
+    // Sync native Android PiP / Background Audio state
+    useEffect(() => {
+      void syncNativePlaybackState({
+        playing: isPlaying,
+        watchVisible: !isMini,
+        audioMode,
+      });
+    }, [isPlaying, isMini, audioMode]);
+
+    // Clean up native playing state when unmounted
+    useEffect(() => {
+      return () => {
+        if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+        void syncNativePlaybackState({ playing: false, watchVisible: false, audioMode: false });
+      };
+    }, []);
+
+    // Lock-Screen & Android Notification Media Controls via MediaSession API
+    useEffect(() => {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: video.title,
+          artist: video.channelName,
+          album: 'VeloTube',
+          artwork: [
+            { src: video.thumbnail, sizes: '480x360', type: 'image/jpeg' },
+          ],
+        });
+        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+        navigator.mediaSession.setActionHandler('play', () => {
+          if (!isPlaying) togglePlay();
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          if (isPlaying) pause();
+        });
+        navigator.mediaSession.setActionHandler('seekbackward', () => {
+          performSeek(Math.max(0, currentTime - 10));
+        });
+        navigator.mediaSession.setActionHandler('seekforward', () => {
+          performSeek(currentTime + 10);
+        });
+        navigator.mediaSession.setActionHandler('nexttrack', hasNextVideo ? onNextVideo : null);
+      } catch {
+        // ignore unsupported mediaSession actions
+      }
+    }, [video.title, video.channelName, video.thumbnail, isPlaying, togglePlay, pause, performSeek, currentTime, hasNextVideo, onNextVideo]);
+
+    // Sleep Timer countdown
+    useEffect(() => {
+      if (sleepRemainingSec === null) return;
+      if (sleepRemainingSec <= 0) {
+        pause();
+        setSleepRemainingSec(null);
+        onNotify?.('Timer tidur selesai · pemutaran dijeda');
+        return;
+      }
+      const timer = setTimeout(() => {
+        setSleepRemainingSec((prev) => (prev !== null ? prev - 1 : null));
+      }, 1000);
+      return () => clearTimeout(timer);
+    }, [sleepRemainingSec, pause, onNotify]);
+
+    // Dismiss Sleep Timer menu on outside click
+    useEffect(() => {
+      if (!showSleepMenu) return;
+      const onPointerDown = (e: MouseEvent) => {
+        if (sleepMenuRef.current && !sleepMenuRef.current.contains(e.target as Node)) {
+          setShowSleepMenu(false);
+        }
+      };
+      document.addEventListener('mousedown', onPointerDown);
+      return () => document.removeEventListener('mousedown', onPointerDown);
+    }, [showSleepMenu]);
 
     useImperativeHandle(
       ref,
@@ -672,6 +808,12 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 onEnded={() => {
+                  if (sleepEndOfVideo) {
+                    setSleepEndOfVideo(false);
+                    setIsPlaying(false);
+                    onNotify?.('Timer tidur (akhir video) · pemutaran dihentikan');
+                    return;
+                  }
                   if (!latestRef.current.loopVideo && latestRef.current.autoplayNext) {
                     latestRef.current.onVideoEnded();
                   }
@@ -699,20 +841,44 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
             )}
           </div>
 
-          {/* Mobile Touch Double-Tap Gesture Zones (scoped to mobile & inset away from player controls) */}
-          {!isMini && !audioMode && (
+          {/* Mobile Touch Double-Tap (-10s/+10s) & Long-Press (2x Speed) Gesture Zones */}
+          {!isMini && !isNativePip && !audioMode && (
             <>
               <div
-                onTouchEnd={() => handleGestureTap('left')}
+                onTouchStart={startHold2x}
+                onTouchEnd={() => {
+                  endHold2x();
+                  handleGestureTap('left');
+                }}
+                onTouchCancel={endHold2x}
+                onMouseDown={startHold2x}
+                onMouseUp={endHold2x}
+                onMouseLeave={endHold2x}
                 aria-hidden="true"
-                className="lg:hidden absolute left-0 top-12 bottom-16 w-[20%] z-10"
+                className="absolute left-0 top-12 bottom-16 w-[22%] z-10"
               />
               <div
-                onTouchEnd={() => handleGestureTap('right')}
+                onTouchStart={startHold2x}
+                onTouchEnd={() => {
+                  endHold2x();
+                  handleGestureTap('right');
+                }}
+                onTouchCancel={endHold2x}
+                onMouseDown={startHold2x}
+                onMouseUp={endHold2x}
+                onMouseLeave={endHold2x}
                 aria-hidden="true"
-                className="lg:hidden absolute right-0 top-12 bottom-16 w-[20%] z-10"
+                className="absolute right-0 top-12 bottom-16 w-[22%] z-10"
               />
             </>
+          )}
+
+          {/* Long-Press 2x Speed Pill Indicator (YouTube style) */}
+          {isHolding2x && (
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-black/85 border border-white/15 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xl">
+              <span>2x Kecepatan</span>
+              <FastForward className="w-3.5 h-3.5 text-[var(--primary)]" />
+            </div>
           )}
 
           {/* Double-Tap Seek Visual Indicator */}
@@ -880,7 +1046,7 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
         </div>
 
         {/* Mini-Player Footer Info & Controls */}
-        {isMini ? (
+        {isNativePip ? null : isMini ? (
           <div className="px-3 py-2.5 flex items-center gap-2.5 bg-[#121215]">
             <button
               type="button"
@@ -1057,6 +1223,77 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                   )}
                 </div>
 
+                {/* Sleep Timer Menu */}
+                <div ref={sleepMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowSleepMenu((v) => !v)}
+                    title="Timer Tidur"
+                    className={`h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[11px] font-mono-num transition-colors ${
+                      sleepRemainingSec !== null || sleepEndOfVideo
+                        ? 'bg-[var(--primary)]/20 text-white border border-[var(--primary)]/50'
+                        : 'hover:bg-[#18181C] text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    <Moon className="w-3.5 h-3.5" />
+                    {sleepRemainingSec !== null ? (
+                      <span>{formatTime(sleepRemainingSec)}</span>
+                    ) : sleepEndOfVideo ? (
+                      <span>Akhir</span>
+                    ) : null}
+                  </button>
+                  {showSleepMenu && (
+                    <div className="absolute right-0 bottom-9 w-40 rounded-xl bg-[#121215] border border-[#26262C] shadow-2xl p-1.5 z-30 space-y-0.5">
+                      <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
+                        Timer Tidur
+                      </p>
+                      {(
+                        [
+                          { label: 'Mati', mins: 0 },
+                          { label: '15 menit', mins: 15 },
+                          { label: '30 menit', mins: 30 },
+                          { label: '45 menit', mins: 45 },
+                          { label: '60 menit', mins: 60 },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.mins}
+                          type="button"
+                          onClick={() => {
+                            setSleepEndOfVideo(false);
+                            setSleepRemainingSec(opt.mins > 0 ? opt.mins * 60 : null);
+                            setShowSleepMenu(false);
+                            onNotify?.(
+                              opt.mins > 0
+                                ? `Timer tidur diatur ${opt.mins} menit`
+                                : 'Timer tidur dimatikan'
+                            );
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-[#F4F4F5] hover:bg-[#18181C] transition-colors"
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSleepRemainingSec(null);
+                          setSleepEndOfVideo(true);
+                          setShowSleepMenu(false);
+                          onNotify?.('Timer tidur: berhenti di akhir video');
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors ${
+                          sleepEndOfVideo
+                            ? 'bg-[var(--primary)] text-white'
+                            : 'text-[#F4F4F5] hover:bg-[#18181C]'
+                        }`}
+                      >
+                        Akhir video
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 {/* Volume & Brightness Quick Panel Toggle */}
                 <button
                   type="button"
@@ -1069,6 +1306,16 @@ export const UnifiedPlayer = React.forwardRef<UnifiedPlayerHandle, UnifiedPlayer
                   }`}
                 >
                   <Sun className="w-3.5 h-3.5" />
+                </button>
+
+                {/* Native Android / Browser Picture-in-Picture */}
+                <button
+                  type="button"
+                  onClick={() => void handleNativePip()}
+                  title="Picture-in-Picture (PiP)"
+                  className="h-8 w-8 rounded-lg hover:bg-[#18181C] text-[#A1A1AA] hover:text-white flex items-center justify-center transition-colors"
+                >
+                  <PictureInPicture2 className="w-3.5 h-3.5" />
                 </button>
 
                 {/* Theater Mode */}

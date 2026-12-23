@@ -1,8 +1,12 @@
 package app.velotube.player;
 
+import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
@@ -17,6 +21,7 @@ public class MainActivity extends BridgeActivity implements ModifiedMainActivity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(VeloDownloaderPlugin.class);
+        registerPlugin(VeloPlayerPlugin.class);
         super.onCreate(savedInstanceState);
 
         int darkBg = Color.parseColor("#09090B");
@@ -54,6 +59,55 @@ public class MainActivity extends BridgeActivity implements ModifiedMainActivity
                 }
             }
         );
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            VeloPlayerPlugin.isVideoPlaying &&
+            VeloPlayerPlugin.isWatchVisible &&
+            !VeloPlayerPlugin.isAudioMode &&
+            !isInPictureInPictureMode()
+        ) {
+            try {
+                PictureInPictureParams params = new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(16, 9))
+                    .build();
+                enterPictureInPictureMode(params);
+            } catch (Exception ignored) {
+                // Device may disallow PiP in certain states
+            }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        WebView webView = bridge != null ? bridge.getWebView() : null;
+        if (webView != null) {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('velotube:pip',{detail:{active:" +
+                    (isInPictureInPictureMode ? "true" : "false") +
+                    "}}));",
+                null
+            );
+        }
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        // Keep media playback alive in PiP or background Audio Mode
+        if (
+            (VeloPlayerPlugin.isVideoPlaying && (VeloPlayerPlugin.isAudioMode || isInPictureInPictureMode())) &&
+            this.bridge != null &&
+            this.bridge.getWebView() != null
+        ) {
+            this.bridge.getWebView().onResume();
+            this.bridge.getWebView().resumeTimers();
+        }
     }
 
     @Override

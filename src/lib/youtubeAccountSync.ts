@@ -1,6 +1,13 @@
-import type { ChannelSubscription, CompactPlaylistVideo, ProfilePlaylist } from '../types';
+import type {
+  ChannelSubscription,
+  CompactPlaylistVideo,
+  ProfilePlaylist,
+  UserVideoRating,
+  YouTubeComment,
+} from '../types';
 
 export const YOUTUBE_READONLY_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+export const YOUTUBE_FULL_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
 
@@ -345,4 +352,193 @@ export function mergeSyncedSubscriptions(
     });
   }
   return Array.from(byId.values()).slice(0, 60);
+}
+
+async function sendYouTubeMutation<T = unknown>(
+  path: string,
+  accessToken: string,
+  method: 'POST' | 'DELETE',
+  body?: unknown,
+  fetchImpl: typeof fetch = fetch
+): Promise<T | null> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${YT_API_BASE}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new YouTubeApiSyncError('NETWORK', 'Gagal terhubung ke server YouTube');
+  }
+
+  if (!response.ok) {
+    let payload: YouTubeApiErrorPayload | null = null;
+    try {
+      payload = (await response.json()) as YouTubeApiErrorPayload;
+    } catch {
+      payload = null;
+    }
+    const reason = payload?.error?.errors?.[0]?.reason || '';
+    const msg = payload?.error?.message || `HTTP ${response.status}`;
+    const lower = `${reason} ${msg}`.toLowerCase();
+
+    if (lower.includes('subscriptionduplicate')) {
+      return null;
+    }
+    if (response.status === 401 || lower.includes('invalidcredentials') || lower.includes('autherror')) {
+      throw new YouTubeApiSyncError('UNAUTHORIZED', 'Sesi izin YouTube habis · tekan lagi untuk otorisasi ulang');
+    }
+    if (lower.includes('quotaexceeded')) {
+      throw new YouTubeApiSyncError('QUOTA_EXCEEDED', 'Kuota YouTube API harian penuh');
+    }
+    if (
+      response.status === 403 &&
+      (lower.includes('accessnotconfigured') ||
+        lower.includes('disabled') ||
+        lower.includes('insufficientpermissions'))
+    ) {
+      throw new YouTubeApiSyncError(
+        'API_NOT_ENABLED',
+        'Izin YouTube (youtube.force-ssl) atau YouTube Data API v3 belum aktif'
+      );
+    }
+    throw new YouTubeApiSyncError('NETWORK', `Aksi YouTube gagal: ${msg.slice(0, 70)}`);
+  }
+
+  if (response.status === 204) return null;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function rateYouTubeVideo(
+  accessToken: string,
+  videoId: string,
+  rating: UserVideoRating,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  await sendYouTubeMutation(
+    `/videos/rate?id=${encodeURIComponent(videoId)}&rating=${encodeURIComponent(rating)}`,
+    accessToken,
+    'POST',
+    undefined,
+    fetchImpl
+  );
+}
+
+export async function getYouTubeVideoRating(
+  accessToken: string,
+  videoId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<UserVideoRating> {
+  const data = await fetchYouTubeJson<{ items?: Array<{ rating?: string }> }>(
+    `/videos/getRating?id=${encodeURIComponent(videoId)}`,
+    accessToken,
+    fetchImpl
+  );
+  const raw = data.items?.[0]?.rating;
+  if (raw === 'like' || raw === 'dislike' || raw === 'none') return raw;
+  return 'none';
+}
+
+export async function postYouTubeComment(
+  accessToken: string,
+  videoId: string,
+  text: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<YouTubeComment> {
+  const cleanText = text.trim().slice(0, 1000);
+  if (!cleanText) {
+    throw new YouTubeApiSyncError('NETWORK', 'Komentar tidak boleh kosong');
+  }
+  const res = await sendYouTubeMutation<{
+    id?: string;
+    snippet?: {
+      topLevelComment?: {
+        snippet?: {
+          authorDisplayName?: string;
+          authorProfileImageUrl?: string;
+          textDisplay?: string;
+          textOriginal?: string;
+          likeCount?: number;
+        };
+      };
+    };
+  }>(
+    '/commentThreads?part=snippet',
+    accessToken,
+    'POST',
+    {
+      snippet: {
+        videoId,
+        topLevelComment: {
+          snippet: { textOriginal: cleanText },
+        },
+      },
+    },
+    fetchImpl
+  );
+
+  const snip = res?.snippet?.topLevelComment?.snippet;
+  return {
+    id: res?.id || `yt-c-${Date.now()}`,
+    author: snip?.authorDisplayName || 'Anda',
+    avatar: snip?.authorProfileImageUrl || '',
+    text: snip?.textOriginal || cleanText,
+    likes: Number(snip?.likeCount || 0),
+    published: 'Baru saja',
+    verified: false,
+    pinned: false,
+  };
+}
+
+export async function subscribeYouTubeChannel(
+  accessToken: string,
+  channelId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  if (!/^UC[a-zA-Z0-9_-]{22}$/.test(channelId)) return;
+  await sendYouTubeMutation(
+    '/subscriptions?part=snippet',
+    accessToken,
+    'POST',
+    {
+      snippet: {
+        resourceId: {
+          kind: 'youtube#channel',
+          channelId,
+        },
+      },
+    },
+    fetchImpl
+  );
+}
+
+export async function unsubscribeYouTubeChannel(
+  accessToken: string,
+  channelId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  if (!/^UC[a-zA-Z0-9_-]{22}$/.test(channelId)) return;
+  const list = await fetchYouTubeJson<{ items?: Array<{ id?: string }> }>(
+    `/subscriptions?part=id&mine=true&forChannelId=${encodeURIComponent(channelId)}`,
+    accessToken,
+    fetchImpl
+  );
+  const subId = list.items?.[0]?.id;
+  if (!subId) return;
+  await sendYouTubeMutation(
+    `/subscriptions?id=${encodeURIComponent(subId)}`,
+    accessToken,
+    'DELETE',
+    undefined,
+    fetchImpl
+  );
 }

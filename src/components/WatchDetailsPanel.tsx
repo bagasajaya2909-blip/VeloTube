@@ -13,6 +13,7 @@ import {
   Pin,
   Plus,
   Repeat,
+  Send,
   Share2,
   ShieldCheck,
   Sparkles,
@@ -27,6 +28,7 @@ import type {
   ProfilePlaylist,
   SponsorSegment,
   TimestampNote,
+  UserVideoRating,
   VideoChapter,
   VideoItem,
   YouTubeComment,
@@ -38,6 +40,7 @@ interface WatchDetailsPanelProps {
   chapters: VideoChapter[];
   channelMeta: { avatar: string | null; subscriberCount: string | null };
   dislikes: DislikeStats;
+  userRating: UserVideoRating;
   segments: SponsorSegment[];
   comments: YouTubeComment[];
   commentsLoading: boolean;
@@ -51,6 +54,9 @@ interface WatchDetailsPanelProps {
   abLoop: { a: number | null; b: number | null };
   focusRemainingSec: number | null;
   onToggleSubscribe: (channel: ChannelSubscription) => void;
+  onOpenChannel: (channel: ChannelSubscription) => void;
+  onRateVideo: (rating: UserVideoRating) => void;
+  onPostComment: (text: string) => Promise<boolean>;
   onSaveToPlaylist: (playlistId: string, video: VideoItem) => void;
   onCreatePlaylist: (name: string) => void;
   onChangeSpeed: (rate: number) => void;
@@ -76,6 +82,7 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   chapters,
   channelMeta,
   dislikes,
+  userRating,
   segments,
   comments,
   commentsLoading,
@@ -89,6 +96,9 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   abLoop,
   focusRemainingSec,
   onToggleSubscribe,
+  onOpenChannel,
+  onRateVideo,
+  onPostComment,
   onSaveToPlaylist,
   onCreatePlaylist,
   onChangeSpeed,
@@ -110,6 +120,8 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
   const [showSaveMenu, setShowSaveMenu] = useState(false);
   const [newPlName, setNewPlName] = useState('');
   const [noteDraft, setNoteDraft] = useState('');
+  const [commentDraft, setCommentDraft] = useState('');
+  const [postingComment, setPostingComment] = useState(false);
   const [bottomTab, setBottomTab] = useState<'comments' | 'notes'>('comments');
   const saveMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -138,6 +150,13 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
 
   const isInAnyPlaylist = playlists.some((pl) => pl.items.some((i) => i.videoId === video.videoId));
 
+  const currentChannelObj: ChannelSubscription = {
+    channelId: video.channelId || `ch-${video.channelName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    name: video.channelName,
+    url: video.channelUrl || `https://www.youtube.com/watch?v=${video.videoId}`,
+    thumbnail: channelMeta.avatar || video.thumbnail,
+  };
+
   return (
     <div className="mt-3.5 space-y-3.5">
       {/* 1. Authentic YouTube Video Title */}
@@ -148,38 +167,39 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
       {/* 2. Authentic YouTube Channel & Primary Action Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-sm font-semibold text-[#F4F4F5]">
-            {channelMeta.avatar ? (
-              <img
-                src={channelMeta.avatar}
-                alt={video.channelName}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              video.channelName.slice(0, 1).toUpperCase()
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => onOpenChannel(currentChannelObj)}
+            className="flex items-center gap-3 min-w-0 text-left group"
+          >
+            <div className="w-10 h-10 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-sm font-semibold text-[#F4F4F5] group-hover:border-[var(--primary)] transition-colors">
+              {channelMeta.avatar ? (
+                <img
+                  src={channelMeta.avatar}
+                  alt={video.channelName}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                video.channelName.slice(0, 1).toUpperCase()
+              )}
+            </div>
 
-          <div className="min-w-0">
-            <p className="text-[14px] font-semibold text-[#F4F4F5] truncate">{video.channelName}</p>
-            {channelMeta.subscriberCount && (
-              <p className="text-[12px] text-[#A1A1AA] tabular-nums truncate">
-                {channelMeta.subscriberCount}
+            <div className="min-w-0">
+              <p className="text-[14px] font-semibold text-[#F4F4F5] group-hover:text-white truncate">
+                {video.channelName}
               </p>
-            )}
-          </div>
+              {channelMeta.subscriberCount && (
+                <p className="text-[12px] text-[#A1A1AA] tabular-nums truncate">
+                  {channelMeta.subscriberCount}
+                </p>
+              )}
+            </div>
+          </button>
 
           <button
             type="button"
-            onClick={() =>
-              onToggleSubscribe({
-                channelId: video.channelId || `ch-${video.channelName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-                name: video.channelName,
-                url: video.channelUrl || `https://www.youtube.com/watch?v=${video.videoId}`,
-                thumbnail: channelMeta.avatar || video.thumbnail,
-              })
-            }
+            onClick={() => onToggleSubscribe(currentChannelObj)}
             className={`ml-1 min-h-[40px] px-4 py-2 rounded-full text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
               isSubscribed
                 ? 'bg-[#18181C] border border-[#26262C] text-[#F4F4F5] hover:bg-[#222228]'
@@ -195,19 +215,41 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
         <div className="flex flex-wrap items-center gap-2 max-w-full">
           <div className="flex flex-col shrink-0">
             <div className="flex items-center h-10 rounded-full bg-[#18181C] border border-[#26262C] overflow-hidden text-[13px] font-mono-num">
-              <div className="flex items-center gap-1.5 px-3.5 text-[#F4F4F5]">
-                <ThumbsUp className="w-4 h-4" />
-                <span>{dislikes.available ? formatCompactCount(dislikes.likes) : '—'}</span>
-              </div>
-              {profile.showDislikes && (
-                <>
-                  <div className="w-px h-5 bg-[#26262C]" />
-                  <div className="flex items-center gap-1.5 px-3.5 text-[#A1A1AA]">
-                    <ThumbsDown className="w-4 h-4" />
-                    <span>{dislikes.available ? formatCompactCount(dislikes.dislikes) : '—'}</span>
-                  </div>
-                </>
-              )}
+              <button
+                type="button"
+                onClick={() => onRateVideo(userRating === 'like' ? 'none' : 'like')}
+                aria-label="Suka video ini"
+                className={`h-full flex items-center gap-1.5 px-3.5 transition-colors ${
+                  userRating === 'like'
+                    ? 'bg-[var(--primary)]/20 text-[var(--primary)] font-semibold'
+                    : 'text-[#F4F4F5] hover:bg-[#222228]'
+                }`}
+              >
+                <ThumbsUp className={`w-4 h-4 ${userRating === 'like' ? 'fill-current' : ''}`} />
+                <span>
+                  {dislikes.available
+                    ? formatCompactCount(dislikes.likes + (userRating === 'like' ? 1 : 0))
+                    : userRating === 'like'
+                      ? 'Disukai'
+                      : 'Suka'}
+                </span>
+              </button>
+              <div className="w-px h-5 bg-[#26262C]" />
+              <button
+                type="button"
+                onClick={() => onRateVideo(userRating === 'dislike' ? 'none' : 'dislike')}
+                aria-label="Tidak suka video ini"
+                className={`h-full flex items-center gap-1.5 px-3.5 transition-colors ${
+                  userRating === 'dislike'
+                    ? 'bg-white/15 text-white font-semibold'
+                    : 'text-[#A1A1AA] hover:bg-[#222228] hover:text-white'
+                }`}
+              >
+                <ThumbsDown className={`w-4 h-4 ${userRating === 'dislike' ? 'fill-current' : ''}`} />
+                {profile.showDislikes && (
+                  <span>{dislikes.available ? formatCompactCount(dislikes.dislikes) : '—'}</span>
+                )}
+              </button>
             </div>
             {profile.showDislikes && likeRatio !== null && (
               <div className="mt-1 h-0.5 w-full rounded-full bg-[#26262C] overflow-hidden" title={`Rasio Suka ${likeRatio}%`}>
@@ -532,65 +574,101 @@ export const WatchDetailsPanel: React.FC<WatchDetailsPanelProps> = ({
           </div>
 
           {bottomTab === 'comments' ? (
-            commentsLoading ? (
-              <div className="space-y-3 animate-pulse">
-                {[1, 2, 3].map((n) => (
-                  <div key={n} className="flex gap-3">
-                    <div className="w-8 h-8 rounded-full bg-[#18181C] shrink-0" />
-                    <div className="flex-1 space-y-1.5">
-                      <div className="h-3 bg-[#18181C] rounded w-1/3" />
-                      <div className="h-3.5 bg-[#18181C] rounded w-5/6" />
+            <div className="space-y-4">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!commentDraft.trim() || postingComment) return;
+                  setPostingComment(true);
+                  try {
+                    const ok = await onPostComment(commentDraft.trim());
+                    if (ok) setCommentDraft('');
+                  } finally {
+                    setPostingComment(false);
+                  }
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={commentDraft}
+                  onChange={(e) => setCommentDraft(e.target.value)}
+                  placeholder="Tulis komentar publik ke YouTube..."
+                  maxLength={500}
+                  disabled={postingComment}
+                  className="flex-1 min-w-0 h-10 px-3 text-xs bg-[#09090B] border border-[#26262C] rounded-lg text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[var(--primary)]"
+                />
+                <button
+                  type="submit"
+                  disabled={!commentDraft.trim() || postingComment}
+                  aria-label="Kirim komentar"
+                  className="h-10 px-3.5 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{postingComment ? 'Mengirim...' : 'Kirim'}</span>
+                </button>
+              </form>
+
+              {commentsLoading ? (
+                <div className="space-y-3 animate-pulse">
+                  {[1, 2, 3].map((n) => (
+                    <div key={n} className="flex gap-3">
+                      <div className="w-8 h-8 rounded-full bg-[#18181C] shrink-0" />
+                      <div className="flex-1 space-y-1.5">
+                        <div className="h-3 bg-[#18181C] rounded w-1/3" />
+                        <div className="h-3.5 bg-[#18181C] rounded w-5/6" />
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
-            ) : comments.length === 0 ? (
-              <p className="text-xs text-[#A1A1AA] py-2">
-                Komentar YouTube belum tersedia untuk video ini atau sedang dibatasi.
-              </p>
-            ) : (
-              <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
-                {comments.map((c) => (
-                  <div key={c.id} className="flex gap-3">
-                    <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-xs font-semibold text-[#F4F4F5]">
-                      {c.avatar ? (
-                        <img
-                          src={c.avatar}
-                          alt={c.author}
-                          loading="lazy"
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        c.author.slice(0, 1).toUpperCase()
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-1.5 text-xs">
-                        <span className="font-medium text-[#F4F4F5] truncate">{c.author}</span>
-                        {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0" />}
-                        {c.pinned && <Pin className="w-3 h-3 text-[var(--primary)] shrink-0" />}
-                        {c.published && (
-                          <>
-                            <span aria-hidden="true" className="text-[#71717A]">·</span>
-                            <span className="text-[11px] text-[#71717A] shrink-0">{c.published}</span>
-                          </>
+                  ))}
+                </div>
+              ) : comments.length === 0 ? (
+                <p className="text-xs text-[#A1A1AA] py-2">
+                  Komentar YouTube belum tersedia untuk video ini atau sedang dibatasi.
+                </p>
+              ) : (
+                <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
+                  {comments.map((c) => (
+                    <div key={c.id} className="flex gap-3">
+                      <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] border border-[#26262C] shrink-0 flex items-center justify-center text-xs font-semibold text-[#F4F4F5]">
+                        {c.avatar ? (
+                          <img
+                            src={c.avatar}
+                            alt={c.author}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          c.author.slice(0, 1).toUpperCase()
                         )}
                       </div>
-                      <p className="text-[13px] leading-relaxed text-[#D4D4D8] whitespace-pre-line break-words">
-                        {c.text}
-                      </p>
-                      {c.likes > 0 && (
-                        <div className="inline-flex items-center gap-1 text-[11px] font-mono-num text-[#A1A1AA] pt-0.5">
-                          <ThumbsUp className="w-3 h-3" />
-                          <span>{formatCompactCount(c.likes)}</span>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="font-medium text-[#F4F4F5] truncate">{c.author}</span>
+                          {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0" />}
+                          {c.pinned && <Pin className="w-3 h-3 text-[var(--primary)] shrink-0" />}
+                          {c.published && (
+                            <>
+                              <span aria-hidden="true" className="text-[#71717A]">·</span>
+                              <span className="text-[11px] text-[#71717A] shrink-0">{c.published}</span>
+                            </>
+                          )}
                         </div>
-                      )}
+                        <p className="text-[13px] leading-relaxed text-[#D4D4D8] whitespace-pre-line break-words">
+                          {c.text}
+                        </p>
+                        {c.likes > 0 && (
+                          <div className="inline-flex items-center gap-1 text-[11px] font-mono-num text-[#A1A1AA] pt-0.5">
+                            <ThumbsUp className="w-3 h-3" />
+                            <span>{formatCompactCount(c.likes)}</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
-            )
+                  ))}
+                </div>
+              )}
+            </div>
           ) : (
             <div className="space-y-3">
               <form

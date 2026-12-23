@@ -151,4 +151,20 @@ export interface WatchHistoryEntry {
   updatedAtMs: number;
 }
 
-export type AppView = 'home' | 'watch' | 'subscriptions' | 'playlists' | 'history' | 'extensions';
+export type UserVideoRating = 'like' | 'dislike' | 'none';
+
+export interface SearchFilters {
+  type: 'all' | 'video' | 'shorts';
+  duration: 'all' | 'short' | 'medium' | 'long';
+  sort: 'relevance' | 'views' | 'duration';
+}
+
+export type AppView =
+  | 'home'
+  | 'shorts'
+  | 'watch'
+  | 'channel'
+  | 'subscriptions'
+  | 'playlists'
+  | 'history'
+  | 'extensions';

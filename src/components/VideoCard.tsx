@@ -5,6 +5,7 @@ import type { VideoItem } from '../types';
 interface VideoCardProps {
   video: VideoItem;
   onSelect: (video: VideoItem) => void;
+  onSelectChannel?: (video: VideoItem) => void;
   onQuickSave?: (video: VideoItem) => void;
   isSaved?: boolean;
   progressPercent?: number;
@@ -15,6 +16,7 @@ interface VideoCardProps {
 export const VideoCard: React.FC<VideoCardProps> = ({
   video,
   onSelect,
+  onSelectChannel,
   onQuickSave,
   isSaved = false,
   progressPercent,
@@ -73,7 +75,20 @@ export const VideoCard: React.FC<VideoCardProps> = ({
             {video.title}
           </h3>
           <div className="mt-1 space-y-0.5 text-[11px] text-[#A1A1AA]">
-            <p className="truncate">{video.channelName}</p>
+            {onSelectChannel ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectChannel(video);
+                }}
+                className="truncate max-w-full text-left hover:text-white transition-colors"
+              >
+                {video.channelName}
+              </button>
+            ) : (
+              <p className="truncate">{video.channelName}</p>
+            )}
             {(video.viewsLabel || video.publishedLabel) && (
               <p className="truncate tabular-nums">
                 {[video.viewsLabel, video.publishedLabel].filter(Boolean).join(' · ')}
@@ -159,7 +174,20 @@ export const VideoCard: React.FC<VideoCardProps> = ({
           {video.title}
         </h3>
         <div className="flex items-center gap-1.5 text-[12px] text-[#A1A1AA] truncate">
-          <span className="truncate">{video.channelName}</span>
+          {onSelectChannel ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectChannel(video);
+              }}
+              className="truncate hover:text-white transition-colors"
+            >
+              {video.channelName}
+            </button>
+          ) : (
+            <span className="truncate">{video.channelName}</span>
+          )}
           {video.viewsLabel && (
             <>
               <span aria-hidden="true">·</span>

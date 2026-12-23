@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import {
   fetchYouTubeAccountData,
   formatDurationSeconds,
+  getYouTubeVideoRating,
   mergeSyncedPlaylists,
   mergeSyncedSubscriptions,
   parseIsoDurationToSeconds,
+  postYouTubeComment,
+  rateYouTubeVideo,
+  subscribeYouTubeChannel,
+  unsubscribeYouTubeChannel,
   YouTubeApiSyncError,
 } from '../src/lib/youtubeAccountSync';
 
@@ -146,5 +151,101 @@ describe('youtubeAccountSync helpers', () => {
     assert.equal(mergedSubs.length, 2);
     assert.equal(mergedSubs[0].thumbnail, 'https://img/1.jpg');
     assert.equal(mergedSubs[1].channelId, 'UC2');
+  });
+
+  it('rates videos, reads current rating, and posts public comments via YouTube Data API v3', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
+
+      if (url.includes('/videos/rate?')) {
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/videos/getRating?')) {
+        return new Response(JSON.stringify({ items: [{ videoId: 'dQw4w9WgXcQ', rating: 'like' }] }), {
+          status: 200,
+        });
+      }
+      if (url.includes('/commentThreads?')) {
+        return new Response(
+          JSON.stringify({
+            id: 'UgxComment123',
+            snippet: {
+              topLevelComment: {
+                snippet: {
+                  authorDisplayName: 'Bagas',
+                  authorProfileImageUrl: 'https://img.example/avatar.jpg',
+                  textOriginal: 'Mantap banget videonya!',
+                  likeCount: 0,
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    await rateYouTubeVideo('tok', 'dQw4w9WgXcQ', 'like', fakeFetch);
+    assert.equal(calls[0].method, 'POST');
+    assert.ok(calls[0].url.includes('/videos/rate?id=dQw4w9WgXcQ&rating=like'));
+
+    const rating = await getYouTubeVideoRating('tok', 'dQw4w9WgXcQ', fakeFetch);
+    assert.equal(rating, 'like');
+
+    const posted = await postYouTubeComment('tok', 'dQw4w9WgXcQ', '  Mantap banget videonya!  ', fakeFetch);
+    assert.equal(posted.id, 'UgxComment123');
+    assert.equal(posted.author, 'Bagas');
+    assert.equal(posted.text, 'Mantap banget videonya!');
+    assert.equal(posted.published, 'Baru saja');
+  });
+
+  it('handles 2-way subscribe (including duplicate tolerance) and unsubscribe', async () => {
+    const validChannelId = 'UC1234567890123456789012';
+    const calls: Array<{ url: string; method: string }> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      calls.push({ url, method });
+
+      if (method === 'POST' && url.includes('/subscriptions?part=snippet')) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'The subscription that you are trying to create already exists.',
+              errors: [{ reason: 'subscriptionDuplicate' }],
+            },
+          }),
+          { status: 400 }
+        );
+      }
+      if (method === 'GET' && url.includes('/subscriptions?part=id&mine=true')) {
+        return new Response(JSON.stringify({ items: [{ id: 'sub_abc_999' }] }), { status: 200 });
+      }
+      if (method === 'DELETE' && url.includes('/subscriptions?id=sub_abc_999')) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    // Should silently succeed on duplicate subscription
+    await subscribeYouTubeChannel('tok', validChannelId, fakeFetch);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'POST');
+
+    // Should ignore non-UC synthetic IDs without calling network
+    await subscribeYouTubeChannel('tok', 'name:LocalChannel', fakeFetch);
+    assert.equal(calls.length, 1);
+
+    // Should look up subscription ID and DELETE it
+    await unsubscribeYouTubeChannel('tok', validChannelId, fakeFetch);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[1].method, 'GET');
+    assert.equal(calls[2].method, 'DELETE');
+    assert.ok(calls[2].url.includes('id=sub_abc_999'));
   });
 });

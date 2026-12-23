@@ -7,6 +7,7 @@ import {
   Cloud,
   CloudOff,
   Compass,
+  Flame,
   History,
   ListVideo,
   LogOut,
@@ -22,16 +23,19 @@ import {
   Tv,
   X,
 } from 'lucide-react';
+import { ChannelView } from './components/ChannelView';
 import { DownloadModal } from './components/DownloadModal';
 import { ExtensionsDeck } from './components/ExtensionsDeck';
 import { OfflineBanner, PWAInstallTrigger } from './components/PWAInstallSheet';
 import { ProfileModal } from './components/ProfileModal';
 import { PullToRefresh } from './components/PullToRefresh';
+import { ShortsFeed } from './components/ShortsFeed';
 import { UnifiedPlayer, type UnifiedPlayerHandle } from './components/UnifiedPlayer';
 import { VideoCard } from './components/VideoCard';
 import { WatchDetailsPanel } from './components/WatchDetailsPanel';
 import { useProfilesStore } from './hooks/useProfilesStore';
 import { HOME_CATEGORIES, VISUAL_ASSETS } from './lib/assets';
+import { applySearchFilters, DEFAULT_SEARCH_FILTERS } from './lib/searchFilters';
 import {
   fetchDislikeStats,
   fetchHomeFeedByCategory,
@@ -51,6 +55,7 @@ import type {
   ChannelSubscription,
   DislikeStats,
   HomeCategory,
+  SearchFilters,
   SponsorSegment,
   VideoChapter,
   VideoItem,
@@ -94,12 +99,14 @@ export default function App() {
   const [view, setView] = useState<AppView>('home');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [isNativePip, setIsNativePip] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const lastBackPressRef = useRef<number>(0);
 
-  // Search, Autocomplete, Recent Searches & Home Feed state
+  // Search, Autocomplete, Recent Searches, Filters & Home Feed state
   const [searchInput, setSearchInput] = useState('');
   const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>(DEFAULT_SEARCH_FILTERS);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
@@ -110,6 +117,15 @@ export default function App() {
   const [feedError, setFeedError] = useState<string | null>(null);
   const [resolvedChannel, setResolvedChannel] = useState<ChannelSubscription | null>(null);
   const [resolvedPlaylistTitle, setResolvedPlaylistTitle] = useState<string | null>(null);
+
+  // Shorts Feed state
+  const [shortsVideos, setShortsVideos] = useState<VideoItem[]>([]);
+  const [shortsLoading, setShortsLoading] = useState(false);
+
+  // Full Channel Page state
+  const [activeChannel, setActiveChannel] = useState<ChannelSubscription | null>(null);
+  const [channelVideos, setChannelVideos] = useState<VideoItem[]>([]);
+  const [channelLoading, setChannelLoading] = useState(false);
 
   // Subscriptions RSS feed
   const [subFeedVideos, setSubFeedVideos] = useState<VideoItem[]>([]);
@@ -412,6 +428,7 @@ export default function App() {
       setSponsorSegments([]);
       setDislikeStats({ available: false, likes: 0, dislikes: 0, rating: 0, viewCount: 0 });
       if (customQueue) setQueue(customQueue);
+      void store.loadVideoRating(video.videoId);
 
       window.scrollTo({ top: 0, behavior: 'smooth' });
 
@@ -442,7 +459,155 @@ export default function App() {
       setVideoLoading(false);
       setCommentsLoading(false);
     },
-    [activeProfile.hideShorts, activeProfile.sponsorBlockEnabled, activeProfile.sponsorCategories]
+    [activeProfile.hideShorts, activeProfile.sponsorBlockEnabled, activeProfile.sponsorCategories, store]
+  );
+
+  // Listen for Android native Picture-in-Picture state changes from MainActivity.java
+  useEffect(() => {
+    const onPip = (e: Event) => {
+      const detail = (e as CustomEvent<{ active?: boolean }>).detail;
+      setIsNativePip(Boolean(detail?.active));
+    };
+    window.addEventListener('velotube:pip', onPip);
+    return () => window.removeEventListener('velotube:pip', onPip);
+  }, []);
+
+  // Load vertical YouTube Shorts feed
+  const loadShortsFeed = useCallback(async () => {
+    setShortsLoading(true);
+    try {
+      const queries = [
+        '#shorts trending indonesia terbaru',
+        `${activeProfile.homeTopic} #shorts`,
+      ];
+      const results = await Promise.all(
+        queries.map((q) => searchYouTube(q, false).catch(() => [] as VideoItem[]))
+      );
+      const seen = new Set<string>();
+      const combined: VideoItem[] = [];
+      for (const batch of results) {
+        for (const v of batch) {
+          if (seen.has(v.videoId)) continue;
+          seen.add(v.videoId);
+          combined.push(v);
+        }
+      }
+      // Prioritize short-duration / #shorts clips first
+      combined.sort((a, b) => {
+        const aShort = a.isShort || (a.durationSec > 0 && a.durationSec <= 65) ? 1 : 0;
+        const bShort = b.isShort || (b.durationSec > 0 && b.durationSec <= 65) ? 1 : 0;
+        return bShort - aShort;
+      });
+      setShortsVideos(combined.slice(0, 24));
+    } finally {
+      setShortsLoading(false);
+    }
+  }, [activeProfile.homeTopic]);
+
+  useEffect(() => {
+    if (view === 'shorts' && shortsVideos.length === 0 && !shortsLoading) {
+      void loadShortsFeed();
+    }
+  }, [view, shortsVideos.length, shortsLoading, loadShortsFeed]);
+
+  // Open full YouTube Channel Page from any video card, watch screen, Short, or subscription
+  const openChannelPage = useCallback(async (channel: ChannelSubscription) => {
+    setActiveChannel(channel);
+    setChannelVideos([]);
+    setChannelLoading(true);
+    setView('channel');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    try {
+      let loaded: VideoItem[] = [];
+      let enrichedChannel = channel;
+
+      if (channel.channelId && /^UC[a-zA-Z0-9_-]{22}$/.test(channel.channelId)) {
+        const rssVideos = await fetchSubscriptionsFeed([channel.channelId], false).catch(() => []);
+        loaded = rssVideos;
+      }
+
+      if (loaded.length < 4 && channel.url && channel.url.includes('youtube.com')) {
+        const resolved = await resolveYouTubeUrl(channel.url).catch(() => null);
+        if (resolved && resolved.type === 'channel') {
+          enrichedChannel = {
+            ...channel,
+            channelId: resolved.channel.channelId || channel.channelId,
+            name: resolved.channel.name || channel.name,
+            thumbnail: resolved.channel.thumbnail || channel.thumbnail,
+            url: resolved.channel.url || channel.url,
+          };
+          if (resolved.videos.length > loaded.length) {
+            loaded = resolved.videos;
+          }
+        }
+      }
+
+      if (loaded.length < 6) {
+        const searched = await searchYouTube(channel.name, false).catch(() => []);
+        const seen = new Set(loaded.map((v) => v.videoId));
+        for (const item of searched) {
+          if (seen.has(item.videoId)) continue;
+          seen.add(item.videoId);
+          loaded.push(item);
+        }
+      }
+
+      setActiveChannel(enrichedChannel);
+      setChannelVideos(loaded.slice(0, 32));
+    } finally {
+      setChannelLoading(false);
+    }
+  }, []);
+
+  // Reusable native Share Sheet / clipboard helper
+  const shareVideoItem = useCallback(
+    (video: VideoItem, startSec = 0) => {
+      const sec = Math.max(0, Math.floor(startSec));
+      const shareUrl = `https://youtu.be/${video.videoId}${sec > 0 ? `?t=${sec}` : ''}`;
+      const copyToClipboard = () => {
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = shareUrl;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            notify(ok ? 'Tautan video disalin' : 'Gagal menyalin tautan');
+          } catch {
+            notify('Gagal menyalin tautan');
+          }
+        };
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard
+            .writeText(shareUrl)
+            .then(() => notify('Tautan video disalin'))
+            .catch(fallbackCopy);
+        } else {
+          fallbackCopy();
+        }
+      };
+
+      if (typeof navigator.share === 'function') {
+        navigator
+          .share({ title: video.title, url: shareUrl })
+          .catch((err) => {
+            if (err instanceof Error && err.name === 'AbortError') return;
+            copyToClipboard();
+          });
+      } else {
+        copyToClipboard();
+      }
+    },
+    [notify]
+  );
+
+  const filteredFeedVideos = useMemo(
+    () => (searchModeQuery ? applySearchFilters(feedVideos, searchFilters) : feedVideos),
+    [feedVideos, searchModeQuery, searchFilters]
   );
 
   // Refetch SponsorBlock segments live if user toggles categories while watching (with AbortController)
@@ -771,6 +936,21 @@ export default function App() {
     if (wl) void store.saveVideoToPlaylist(wl.id, video);
   };
 
+  const openChannelFromVideo = useCallback(
+    (video: VideoItem) => {
+      if (!video.channelId && !video.channelName) return;
+      void openChannelPage({
+        channelId: video.channelId || `name:${video.channelName}`,
+        name: video.channelName || 'Channel',
+        url:
+          video.channelUrl ||
+          (video.channelId?.startsWith('UC') ? `https://www.youtube.com/channel/${video.channelId}` : ''),
+        thumbnail: video.thumbnail,
+      });
+    },
+    [openChannelPage]
+  );
+
   const playNextVideo = useCallback(() => {
     if (!activeVideo) return;
     if (queue.length > 0) {
@@ -821,6 +1001,7 @@ export default function App() {
 
   const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: 'Beranda', icon: <Compass className="w-5 h-5" /> },
+    { id: 'shorts', label: 'Shorts', icon: <Flame className="w-5 h-5" /> },
     { id: 'subscriptions', label: 'Langganan', icon: <Tv className="w-5 h-5" /> },
     { id: 'playlists', label: 'Koleksi', icon: <ListVideo className="w-5 h-5" /> },
     { id: 'history', label: 'Riwayat', icon: <History className="w-5 h-5" /> },
@@ -832,7 +1013,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#09090B] text-[#F4F4F5] flex flex-col">
-      {/* Compact 3-Zone Top Bar (Safe-area aware for Android edge-to-edge + single-line controls) */}
+      {/* Compact 3-Zone Top Bar (Safe-area aware for Android edge-to-edge + hidden in native PiP) */}
+      {!isNativePip && (
       <header className="sticky top-0 z-30 pt-safe bg-[#09090B]/95 backdrop-blur-md border-b border-[#26262C]">
         <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-5">
         {/* Zone 1: Brand + Rail Toggle */}
@@ -999,10 +1181,23 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setView('extensions')}
+            aria-label="Ekstensi & SponsorBlock"
+            title="Ekstensi & SponsorBlock"
+            className={`lg:hidden w-9 h-9 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+              view === 'extensions'
+                ? 'bg-[var(--primary)] border-[var(--primary)] text-white'
+                : 'bg-[#18181C] border-[#26262C] text-[#A1A1AA] hover:text-white'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setView('history')}
             aria-label="Riwayat tontonan"
             title="Riwayat tontonan"
-            className={`lg:hidden w-10 h-10 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+            className={`lg:hidden w-9 h-9 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
               view === 'history'
                 ? 'bg-[var(--primary)] border-[var(--primary)] text-white'
                 : 'bg-[#18181C] border-[#26262C] text-[#A1A1AA] hover:text-white'
@@ -1015,7 +1210,7 @@ export default function App() {
             type="button"
             onClick={() => setProfileModalOpen(true)}
             title={`Profil aktif: ${activeProfile.name} (Klik untuk ganti / masuk Google)`}
-            className="relative w-10 h-10 rounded-xl border border-[var(--primary)] shrink-0 transition-transform active:scale-95"
+            className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-[var(--primary)] shrink-0 transition-transform active:scale-95"
           >
             <img
               src={VISUAL_ASSETS.avatars[activeProfile.avatarKey]}
@@ -1033,12 +1228,13 @@ export default function App() {
         </div>
         </div>
       </header>
+      )}
 
       {/* Main Workspace Container */}
       <div className="flex-1 flex min-h-0">
         {/* Desktop Visual Left Rail (Art Avatars + Icon Navigation + Cloud Auth) */}
         <aside
-          className={`hidden lg:flex flex-col justify-between sticky top-14 h-[calc(100vh-3.5rem)] border-r border-[#26262C] bg-[#09090B] py-3 transition-[width] duration-150 shrink-0 ${
+          className={`${isNativePip ? 'hidden' : 'hidden lg:flex'} flex-col justify-between sticky top-14 h-[calc(100vh-3.5rem)] border-r border-[#26262C] bg-[#09090B] py-3 transition-[width] duration-150 shrink-0 ${
             store.compactRail ? 'w-[74px] px-2.5' : 'w-[216px] px-3'
           }`}
         >
@@ -1189,19 +1385,19 @@ export default function App() {
 
         {/* Main Scrollable Viewport with Native-Feel Pull-to-Refresh */}
         <PullToRefresh
-          disabled={profileModalOpen || view === 'watch'}
+          disabled={profileModalOpen || downloadModalOpen || view === 'watch' || view === 'shorts' || isNativePip}
           onRefresh={handlePullRefresh}
         >
-        <main className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 pt-4 pb-24 lg:pb-10">
+        <main className={isNativePip ? 'flex-1 min-w-0 p-0' : 'flex-1 min-w-0 px-3 sm:px-5 lg:px-6 pt-4 pb-24 lg:pb-10'}>
           {/* PERSISTENT WATCH STAGE + FLOATING MINI-PLAYER (Single mounted player = zero playback drop) */}
           {activeVideo && (
             <section className={view === 'watch' ? 'block' : 'contents'}>
               <div
                 className={
                   view === 'watch'
-                    ? `mx-auto max-w-[1460px] flex flex-col ${
-                        theaterMode || activeProfile.hideRelated ? '' : 'lg:flex-row'
-                      } gap-6`
+                    ? `${isNativePip ? 'w-full' : 'mx-auto max-w-[1460px]'} flex flex-col ${
+                        theaterMode || activeProfile.hideRelated || isNativePip ? '' : 'lg:flex-row'
+                      } ${isNativePip ? 'gap-0' : 'gap-6'}`
                     : 'contents'
                 }
               >
@@ -1226,6 +1422,7 @@ export default function App() {
                     ambilightEnabled={activeProfile.ambilightEnabled}
                     theaterMode={theaterMode}
                     isMini={view !== 'watch'}
+                    isNativePip={isNativePip}
                     initialStartSec={activeHistoryEntry?.lastPositionSec || 0}
                     onExpandFromMini={() => setView('watch')}
                     onCloseMini={() => setActiveVideo(null)}
@@ -1246,14 +1443,16 @@ export default function App() {
                       setTotalSavedSec((prev) => prev + saved);
                       store.recordSponsorSaved(saved);
                     }}
+                    onNotify={notify}
                   />
 
-                  {view === 'watch' && (
+                  {view === 'watch' && !isNativePip && (
                     <WatchDetailsPanel
                       video={activeVideo}
                       chapters={chapters}
                       channelMeta={videoDetail?.channelMeta || { avatar: null, subscriberCount: null }}
                       dislikes={dislikeStats}
+                      userRating={store.ratingsMap[activeVideo.videoId] || 'none'}
                       segments={sponsorSegments}
                       comments={comments}
                       commentsLoading={commentsLoading}
@@ -1267,6 +1466,16 @@ export default function App() {
                       abLoop={abLoop}
                       focusRemainingSec={focusRemainingSec}
                       onToggleSubscribe={store.toggleSubscription}
+                      onOpenChannel={(ch) => void openChannelPage(ch)}
+                      onRateVideo={(r) => void store.rateVideo(activeVideo.videoId, r)}
+                      onPostComment={async (text) => {
+                        const created = await store.postComment(activeVideo.videoId, text);
+                        if (created) {
+                          setComments((prev) => [created, ...prev]);
+                          return true;
+                        }
+                        return false;
+                      }}
                       onSaveToPlaylist={store.saveVideoToPlaylist}
                       onCreatePlaylist={store.createPlaylist}
                       onChangeSpeed={(rate) => setPlaybackRate(rate)}
@@ -1300,49 +1509,9 @@ export default function App() {
                       }
                       onEnterMiniPlayer={() => setView('home')}
                       onSeekTo={(sec) => playerRef.current?.seekTo(sec)}
-                      onCopyTimestampLink={() => {
-                        const sec = Math.floor(playerRef.current?.getCurrentTime() || 0);
-                        const shareUrl = `https://youtu.be/${activeVideo.videoId}${sec > 0 ? `?t=${sec}` : ''}`;
-                        const copyToClipboard = () => {
-                          const fallbackCopy = () => {
-                            try {
-                              const ta = document.createElement('textarea');
-                              ta.value = shareUrl;
-                              ta.style.position = 'fixed';
-                              ta.style.opacity = '0';
-                              document.body.appendChild(ta);
-                              ta.select();
-                              const ok = document.execCommand('copy');
-                              document.body.removeChild(ta);
-                              notify(ok ? 'Tautan timestamp disalin' : 'Gagal menyalin tautan');
-                            } catch {
-                              notify('Gagal menyalin tautan');
-                            }
-                          };
-                          if (navigator.clipboard?.writeText) {
-                            navigator.clipboard
-                              .writeText(shareUrl)
-                              .then(() => notify('Tautan timestamp disalin'))
-                              .catch(fallbackCopy);
-                          } else {
-                            fallbackCopy();
-                          }
-                        };
-
-                        if (typeof navigator.share === 'function') {
-                          navigator
-                            .share({
-                              title: activeVideo.title,
-                              url: shareUrl,
-                            })
-                            .catch((err) => {
-                              if (err instanceof Error && err.name === 'AbortError') return;
-                              copyToClipboard();
-                            });
-                        } else {
-                          copyToClipboard();
-                        }
-                      }}
+                      onCopyTimestampLink={() =>
+                        shareVideoItem(activeVideo, playerRef.current?.getCurrentTime() || 0)
+                      }
                       onOpenDownload={() => setDownloadModalOpen(true)}
                       onAddNote={(text) => {
                         const now = playerRef.current?.getCurrentTime() || 0;
@@ -1354,7 +1523,7 @@ export default function App() {
                 </div>
 
                 {/* Right YouTube Authentic Secondary Rail (Playlist Queue + Up Next) */}
-                {view === 'watch' && !activeProfile.hideRelated && (
+                {view === 'watch' && !activeProfile.hideRelated && !isNativePip && (
                   <aside
                     className={`w-full ${
                       theaterMode ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : 'lg:w-[360px] xl:w-[390px] shrink-0 space-y-4'
@@ -1377,6 +1546,7 @@ export default function App() {
                               compact
                               active={item.videoId === activeVideo.videoId}
                               onSelect={(v) => void openVideo(v, queue)}
+                              onSelectChannel={openChannelFromVideo}
                             />
                           ))}
                         </div>
@@ -1407,6 +1577,7 @@ export default function App() {
                             video={rel}
                             compact={!theaterMode}
                             onSelect={(v) => void openVideo(v)}
+                            onSelectChannel={openChannelFromVideo}
                           />
                         ))
                       )}
@@ -1501,6 +1672,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setSearchInput('');
+                        setSearchFilters(DEFAULT_SEARCH_FILTERS);
                         void loadCategoryFeed(
                           homeCategory,
                           activeProfile.homeTopic,
@@ -1526,6 +1698,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setSearchInput('');
+                        setSearchFilters(DEFAULT_SEARCH_FILTERS);
                         if (homeCategory === cat.id && (searchModeQuery || resolvedChannel || resolvedPlaylistTitle)) {
                           void loadCategoryFeed(
                             cat.id,
@@ -1548,6 +1721,102 @@ export default function App() {
                   );
                 })}
               </div>
+
+              {/* YouTube Search Filters & Sort Bar (Active during Search) */}
+              {searchModeQuery && (
+                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[#A1A1AA]">
+                      Filter &amp; Urutan · {filteredFeedVideos.length}/{feedVideos.length} hasil
+                    </span>
+                    {(searchFilters.type !== 'all' ||
+                      searchFilters.duration !== 'all' ||
+                      searchFilters.sort !== 'relevance') && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchFilters(DEFAULT_SEARCH_FILTERS)}
+                        className="text-[11px] font-semibold text-[var(--primary)] hover:underline"
+                      >
+                        Reset Filter
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Type Filter */}
+                    <div className="inline-flex items-center rounded-xl bg-[#09090B] border border-[#26262C] p-0.5">
+                      {(
+                        [
+                          { id: 'all', label: 'Semua' },
+                          { id: 'video', label: 'Video' },
+                          { id: 'shorts', label: 'Shorts' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSearchFilters((prev) => ({ ...prev, type: opt.id }))}
+                          className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                            searchFilters.type === opt.id
+                              ? 'bg-[var(--primary)] text-white'
+                              : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Duration Filter */}
+                    <div className="inline-flex items-center rounded-xl bg-[#09090B] border border-[#26262C] p-0.5">
+                      {(
+                        [
+                          { id: 'all', label: 'Durasi: Semua' },
+                          { id: 'short', label: '<4m' },
+                          { id: 'medium', label: '4-20m' },
+                          { id: 'long', label: '>20m' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSearchFilters((prev) => ({ ...prev, duration: opt.id }))}
+                          className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                            searchFilters.duration === opt.id
+                              ? 'bg-[var(--primary)] text-white'
+                              : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Sort Order */}
+                    <div className="inline-flex items-center rounded-xl bg-[#09090B] border border-[#26262C] p-0.5">
+                      {(
+                        [
+                          { id: 'relevance', label: 'Relevansi' },
+                          { id: 'views', label: 'Terpopuler' },
+                          { id: 'duration', label: 'Terpanjang' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSearchFilters((prev) => ({ ...prev, sort: opt.id }))}
+                          className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                            searchFilters.sort === opt.id
+                              ? 'bg-[var(--primary)] text-white'
+                              : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Error State */}
               {feedError && (
@@ -1588,6 +1857,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setSearchInput('');
+                      setSearchFilters(DEFAULT_SEARCH_FILTERS);
                       setHomeCategory('all');
                       void loadCategoryFeed(
                         'all',
@@ -1601,9 +1871,20 @@ export default function App() {
                     Muat Beranda
                   </button>
                 </div>
+              ) : filteredFeedVideos.length === 0 ? (
+                <div className="rounded-2xl bg-[#121215] border border-[#26262C] p-10 text-center space-y-3">
+                  <p className="text-sm text-[#A1A1AA]">Tidak ada hasil yang cocok dengan filter aktif.</p>
+                  <button
+                    type="button"
+                    onClick={() => setSearchFilters(DEFAULT_SEARCH_FILTERS)}
+                    className="h-10 px-4 rounded-xl bg-[var(--primary)] text-white text-xs font-semibold"
+                  >
+                    Reset Filter
+                  </button>
+                </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-6">
-                  {feedVideos.map((vid) => {
+                  {filteredFeedVideos.map((vid) => {
                     const h = historyMap.get(vid.videoId);
                     const pct =
                       h && h.durationSec > 0 ? Math.round((h.lastPositionSec / h.durationSec) * 100) : undefined;
@@ -1612,6 +1893,7 @@ export default function App() {
                         key={vid.videoId}
                         video={vid}
                         onSelect={(v) => void openVideo(v)}
+                        onSelectChannel={openChannelFromVideo}
                         onQuickSave={handleQuickSaveWatchLater}
                         isSaved={watchLaterSet.has(vid.videoId)}
                         progressPercent={pct}
@@ -1684,23 +1966,29 @@ export default function App() {
                     {activeBucket.subscriptions.map((ch) => (
                       <div
                         key={ch.channelId}
-                        className="flex items-center gap-2.5 pl-2 pr-2.5 py-2 rounded-xl bg-[#121215] border border-[#26262C] shrink-0"
+                        className="flex items-center gap-1.5 pl-2 pr-2 py-1.5 rounded-xl bg-[#121215] border border-[#26262C] hover:border-[#3F3F46] shrink-0 transition-colors"
                       >
-                        <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] flex items-center justify-center text-xs font-semibold">
-                          {ch.thumbnail ? (
-                            <img
-                              src={ch.thumbnail}
-                              alt={ch.name}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            ch.name.slice(0, 1).toUpperCase()
-                          )}
-                        </div>
-                        <span className="text-xs font-medium text-[#F4F4F5] max-w-[140px] truncate">
-                          {ch.name}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void openChannelPage(ch)}
+                          className="flex items-center gap-2.5 text-left"
+                        >
+                          <div className="w-8 h-8 rounded-full overflow-hidden bg-[#18181C] flex items-center justify-center text-xs font-semibold shrink-0">
+                            {ch.thumbnail ? (
+                              <img
+                                src={ch.thumbnail}
+                                alt={ch.name}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              ch.name.slice(0, 1).toUpperCase()
+                            )}
+                          </div>
+                          <span className="text-xs font-medium text-[#F4F4F5] hover:text-[var(--primary)] max-w-[140px] truncate transition-colors">
+                            {ch.name}
+                          </span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void store.toggleSubscription(ch)}
@@ -1727,6 +2015,7 @@ export default function App() {
                           key={v.videoId}
                           video={v}
                           onSelect={(vid) => void openVideo(vid)}
+                          onSelectChannel={openChannelFromVideo}
                           onQuickSave={handleQuickSaveWatchLater}
                           isSaved={watchLaterSet.has(v.videoId)}
                         />
@@ -1890,6 +2179,7 @@ export default function App() {
                           isSaved
                           onQuickSave={(v) => void store.saveVideoToPlaylist(selectedPlaylist.id, v)}
                           onSelect={(v) => void openVideo(v)}
+                          onSelectChannel={openChannelFromVideo}
                         />
                       );
                     })}
@@ -1985,6 +2275,7 @@ export default function App() {
                           video={vItem}
                           progressPercent={pct}
                           onSelect={(v) => void openVideo(v)}
+                          onSelectChannel={openChannelFromVideo}
                         />
                         <button
                           type="button"
@@ -2049,12 +2340,49 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* VIEW 6: VERTICAL YOUTUBE SHORTS FEED */}
+          {view === 'shorts' && (
+            <ShortsFeed
+              videos={shortsVideos}
+              loading={shortsLoading}
+              subscriptions={activeBucket.subscriptions}
+              watchLaterSet={watchLaterSet}
+              ratingsMap={store.ratingsMap}
+              onRefresh={() => void loadShortsFeed()}
+              onOpenWatch={(v) => void openVideo(v)}
+              onOpenChannel={(ch) => void openChannelPage(ch)}
+              onToggleSubscribe={(ch) => void store.toggleSubscription(ch)}
+              onToggleSave={handleQuickSaveWatchLater}
+              onRateVideo={(videoId, rating) => void store.rateVideo(videoId, rating)}
+              onShareVideo={(v) => shareVideoItem(v)}
+            />
+          )}
+
+          {/* VIEW 7: FULL CHANNEL PAGE (Videos / Shorts / Popular / About) */}
+          {view === 'channel' && activeChannel && (
+            <ChannelView
+              channel={activeChannel}
+              videos={channelVideos}
+              loading={channelLoading}
+              isSubscribed={activeBucket.subscriptions.some(
+                (s) =>
+                  s.channelId === activeChannel.channelId ||
+                  s.name.toLowerCase() === activeChannel.name.toLowerCase()
+              )}
+              watchLaterSet={watchLaterSet}
+              onBack={() => setView('home')}
+              onToggleSubscribe={(ch) => void store.toggleSubscription(ch)}
+              onSelectVideo={(v, q) => void openVideo(v, q)}
+              onQuickSave={handleQuickSaveWatchLater}
+            />
+          )}
         </main>
         </PullToRefresh>
       </div>
 
       {/* Floating Scroll-to-Top Button */}
-      {showScrollTop && view !== 'watch' && (
+      {!isNativePip && showScrollTop && view !== 'watch' && view !== 'shorts' && (
         <button
           type="button"
           onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
@@ -2068,15 +2396,16 @@ export default function App() {
         </button>
       )}
 
-      {/* Android Mobile Bottom Thumb Navigation Bar (≤15% sticky height cap, 44px+ hitboxes) */}
+      {/* Android Mobile Bottom Thumb Navigation Bar (≤15% sticky height cap, 44px+ hitboxes, hidden in PiP) */}
+      {!isNativePip && (
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09090B]/95 backdrop-blur-md border-t border-[#26262C] pb-safe">
         <div className="grid grid-cols-5 items-center h-[60px]">
           {(
             [
               { id: 'home', label: 'Beranda', icon: <Compass className="w-5 h-5" /> },
+              { id: 'shorts', label: 'Shorts', icon: <Flame className="w-5 h-5" /> },
               { id: 'subscriptions', label: 'Channel', icon: <Tv className="w-5 h-5" /> },
               { id: 'playlists', label: 'Koleksi', icon: <ListVideo className="w-5 h-5" /> },
-              { id: 'extensions', label: 'Ekstensi', icon: <SlidersHorizontal className="w-5 h-5" /> },
             ] as Array<{ id: AppView; label: string; icon: React.ReactNode }>
           ).map((tab) => {
             const active = view === tab.id;
@@ -2119,6 +2448,7 @@ export default function App() {
           </button>
         </div>
       </nav>
+      )}
 
       {/* Profile Switcher / Editor / Google Auth / YouTube Sync / JSON Backup Modal & Bottom Sheet */}
       <ProfileModal
