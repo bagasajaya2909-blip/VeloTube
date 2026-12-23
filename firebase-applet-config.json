@@ -1,12 +1,12 @@
 {
-  "projectId": "invertible-inn-0c43l",
-  "appId": "1:876467860040:web:da8f6500412363a4cf9e7d",
-  "apiKey": "AIzaSyBi-oSFnX-EQbfPheFSbYAlLQbNpLNka3k",
-  "authDomain": "invertible-inn-0c43l.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-cd69a855-457f-4a4c-9abd-9c18de774d7d",
-  "storageBucket": "invertible-inn-0c43l.firebasestorage.app",
-  "messagingSenderId": "876467860040",
+  "projectId": "velotube-d9af7",
+  "appId": "1:511401610626:android:2a7ccbdf51c404a506539b",
+  "apiKey": "AIzaSyBSS_B9P9O5kApE1xuYxbsmj0jyy3-OHOg",
+  "authDomain": "velotube-d9af7.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "velotube-d9af7.firebasestorage.app",
+  "messagingSenderId": "511401610626",
   "measurementId": "",
-  "oAuthClientId": "876467860040-pcs8t9cortali1pt6d5douprcqm04p1p.apps.googleusercontent.com",
+  "oAuthClientId": "511401610626-5hv36hi3omgka07tai4gd6gpe18rap2p.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }
