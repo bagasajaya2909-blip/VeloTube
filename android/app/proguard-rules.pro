@@ -11,6 +11,9 @@
 # Keep SocialLogin plugin & Google Credential Manager classes intact under R8
 -keep class ee.forgr.capacitor.social.login.** { *; }
 -keep class com.google.android.gms.auth.** { *; }
+-keep class com.google.android.gms.common.api.ApiException { *; }
+-keep class com.google.android.gms.common.api.ResolvableApiException { *; }
+-keep class com.google.android.gms.common.api.Status { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 -keep class androidx.credentials.** { *; }
 -dontwarn com.facebook.**

@@ -692,8 +692,13 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         await signInWithCredential(auth, credential);
         onNotify?.('Berhasil masuk dengan Akun Google');
       } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
         const message = err instanceof Error ? err.message : String(err || '');
-        const lower = message.toLowerCase();
+        const combined = `${code} ${message}`.trim();
+        const lower = combined.toLowerCase();
         if (
           lower.includes('cancel') ||
           lower.includes('user_cancelled') ||
@@ -704,9 +709,14 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
         if (
           lower.includes('28444') ||
           lower.includes('developer console') ||
-          lower.includes('developer_error')
+          lower.includes('developer_error') ||
+          lower.includes('google cloud oauth is not configured')
         ) {
           onNotify?.('SHA-1 APK belum didaftarkan di Firebase Console');
+          return;
+        }
+        if (lower.includes('operation-not-allowed')) {
+          onNotify?.('Aktifkan provider Google di Firebase Authentication dulu');
           return;
         }
         if (lower.includes('nocredential') || lower.includes('no credential')) {
@@ -714,7 +724,8 @@ export function useProfilesStore(onNotify?: (msg: string) => void) {
           return;
         }
         console.error('[VeloTube Native Google Sign-In]', err);
-        onNotify?.('Login Google gagal · periksa koneksi atau konfigurasi Firebase');
+        const detail = (code || message).replace(/\s+/g, ' ').slice(0, 80);
+        onNotify?.(detail ? `Login Google gagal: ${detail}` : 'Login Google gagal');
       }
       return;
     }
