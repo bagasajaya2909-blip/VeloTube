@@ -9,10 +9,16 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
@@ -22,6 +28,7 @@ import app.velotube.player.core.model.VideoChapter
 import app.velotube.player.core.model.VideoDetail
 import app.velotube.player.core.model.VideoItem
 import app.velotube.player.core.model.VideoQualityOption
+import app.velotube.player.core.network.YouTubeRepository
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +66,9 @@ data class PlaybackUiState(
     val chapters: List<VideoChapter> = emptyList(),
     val qualities: List<VideoQualityOption> = emptyList(),
     val selectedQualityLabel: String = "Auto",
+    val playbackError: String? = null,
+    val useWebFallback: Boolean = false,
+    val activeVideoIdForWeb: String? = null,
 )
 
 /**
@@ -89,6 +99,12 @@ class PlayerController(
     private var positionTickerJob: Job? = null
     private var skipToastJob: Job? = null
     private var currentDetail: VideoDetail? = null
+    private var candidateUrls: List<String> = emptyList()
+    private var currentCandidateIndex: Int = 0
+    private var isPlayingOffline: Boolean = false
+
+    @Volatile
+    private var fallbackUserAgent: String = YouTubeRepository.IOS_USER_AGENT
 
     // Local SponsorBlock tracking when using fallback direct ExoPlayer
     private val localSkippedIds = mutableSetOf<String>()
@@ -99,7 +115,12 @@ class PlayerController(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _uiState.update { it.copy(isPlaying = isPlaying) }
+            _uiState.update {
+                it.copy(
+                    isPlaying = isPlaying,
+                    playbackError = if (isPlaying) null else it.playbackError,
+                )
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -111,6 +132,7 @@ class PlayerController(
                     isBuffering = buffering,
                     durationMs = dur,
                     isPlaying = player?.isPlaying == true,
+                    playbackError = if (playbackState == Player.STATE_READY) null else it.playbackError,
                 )
             }
         }
@@ -121,6 +143,10 @@ class PlayerController(
 
         override fun onRepeatModeChanged(repeatMode: Int) {
             _uiState.update { it.copy(isLooping = repeatMode == Player.REPEAT_MODE_ONE) }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            handleStreamError(error)
         }
     }
 
@@ -227,7 +253,19 @@ class PlayerController(
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
+        val dynamicHttpFactory = DataSource.Factory {
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(fallbackUserAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(15_000)
+                .createDataSource()
+        }
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(appContext, dynamicHttpFactory),
+        )
         return ExoPlayer.Builder(appContext)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -240,34 +278,28 @@ class PlayerController(
 
     fun playVideo(detail: VideoDetail, segments: List<SponsorSegment> = emptyList()) {
         currentDetail = detail
+        isPlayingOffline = false
         localSkippedIds.clear()
         localBypassedIds.clear()
         skipToastJob?.cancel()
 
         val sortedSegments = segments.sortedBy { it.startSec }
         val initialQuality = detail.qualities.firstOrNull()?.label ?: "Auto"
-        val streamUrl = if (_uiState.value.isAudioMode && !detail.audioUrl.isNullOrBlank()) {
-            detail.audioUrl
-        } else {
-            (detail.streamUrl ?: "").ifBlank { detail.qualities.firstOrNull()?.url.orEmpty() }
+        candidateUrls = buildCandidateUrls(detail, _uiState.value.isAudioMode)
+        currentCandidateIndex = 0
+
+        if (candidateUrls.isEmpty()) {
+            triggerWebFallback(detail.video, "Stream langsung tidak tersedia, beralih ke pemutar YouTube.")
+            return
         }
 
-        val metadata = MediaMetadata.Builder()
-            .setTitle(detail.video.title)
-            .setArtist(detail.video.channelName)
-            .setArtworkUri(detail.video.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
-            .build()
-
-        val mediaItem = MediaItem.Builder()
-            .setMediaId(detail.video.videoId)
-            .setUri(streamUrl)
-            .setMediaMetadata(metadata)
-            .build()
-
-        val player = ensurePlayer()
-        player.setMediaItem(mediaItem)
-        player.prepare()
-        player.playWhenReady = true
+        val streamUrl = candidateUrls[0]
+        prepareCandidateStream(
+            detail = detail,
+            url = streamUrl,
+            resumePositionMs = 0L,
+            autoPlay = true,
+        )
 
         VeloPlaybackService.activeInstance?.setSponsorSegments(sortedSegments)
         VeloPlaybackService.activeInstance?.clearAbLoop()
@@ -287,12 +319,145 @@ class PlayerController(
                 chapters = detail.chapters,
                 qualities = detail.qualities,
                 selectedQualityLabel = initialQuality,
+                playbackError = null,
+                useWebFallback = false,
+                activeVideoIdForWeb = detail.video.videoId,
             )
+        }
+    }
+
+    fun updateSponsorSegments(segments: List<SponsorSegment>) {
+        val sorted = segments.sortedBy { it.startSec }
+        VeloPlaybackService.activeInstance?.setSponsorSegments(sorted)
+        _uiState.update { it.copy(sponsorSegments = sorted) }
+    }
+
+    fun triggerWebFallback(video: VideoItem, message: String? = null) {
+        activePlayer?.stop()
+        _uiState.update {
+            it.copy(
+                activeVideo = video,
+                isPlaying = false,
+                isBuffering = false,
+                playbackError = message,
+                useWebFallback = true,
+                activeVideoIdForWeb = video.videoId,
+            )
+        }
+    }
+
+    fun retryNativePlayback() {
+        val detail = currentDetail ?: return
+        playVideo(detail, _uiState.value.sponsorSegments)
+    }
+
+    fun stopPlayback() {
+        candidateUrls = emptyList()
+        currentCandidateIndex = 0
+        isPlayingOffline = false
+        currentDetail = null
+        activePlayer?.stop()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                playbackError = null,
+                useWebFallback = false,
+                activeVideoIdForWeb = null,
+            )
+        }
+    }
+
+    private fun prepareCandidateStream(
+        detail: VideoDetail,
+        url: String,
+        resumePositionMs: Long,
+        autoPlay: Boolean,
+    ) {
+        val ua = resolveUserAgentForUrl(url, detail.streamUserAgent)
+        fallbackUserAgent = ua
+        VeloPlaybackService.activeInstance?.setStreamUserAgent(ua)
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(detail.video.title)
+            .setArtist(detail.video.channelName)
+            .setArtworkUri(detail.video.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .build()
+
+        val mediaItemBuilder = MediaItem.Builder()
+            .setMediaId(detail.video.videoId)
+            .setUri(url)
+            .setMediaMetadata(metadata)
+
+        if (isHlsUrl(url)) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+
+        val player = ensurePlayer()
+        if (resumePositionMs > 0L) {
+            player.setMediaItem(mediaItemBuilder.build(), resumePositionMs)
+        } else {
+            player.setMediaItem(mediaItemBuilder.build())
+        }
+        player.prepare()
+        player.playWhenReady = autoPlay
+    }
+
+    private fun handleStreamError(error: PlaybackException) {
+        if (isPlayingOffline) {
+            _uiState.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    playbackError = "File offline tidak dapat diputar (${error.errorCodeName}).",
+                )
+            }
+            return
+        }
+        val detail = currentDetail
+        val nextIndex = currentCandidateIndex + 1
+        if (detail != null && nextIndex < candidateUrls.size) {
+            currentCandidateIndex = nextIndex
+            val nextUrl = candidateUrls[nextIndex]
+            val resumePos = (activePlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
+            _uiState.update {
+                it.copy(
+                    isBuffering = true,
+                    playbackError = null,
+                )
+            }
+            prepareCandidateStream(
+                detail = detail,
+                url = nextUrl,
+                resumePositionMs = resumePos,
+                autoPlay = true,
+            )
+        } else if (detail != null) {
+            triggerWebFallback(
+                video = detail.video,
+                message = "Stream native gagal (${error.errorCodeName}), memutar lewat YouTube player.",
+            )
+        } else {
+            val active = _uiState.value.activeVideo
+            if (active != null) {
+                triggerWebFallback(active, "Stream gagal dimuat (${error.errorCodeName}).")
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        playbackError = "Gagal memutar video (${error.errorCodeName}).",
+                    )
+                }
+            }
         }
     }
 
     fun playOfflineMedia(item: app.velotube.player.core.model.OfflineDownloadItem) {
         currentDetail = null
+        candidateUrls = emptyList()
+        currentCandidateIndex = 0
+        isPlayingOffline = true
         localSkippedIds.clear()
         localBypassedIds.clear()
         skipToastJob?.cancel()
@@ -345,6 +510,9 @@ class PlayerController(
                 chapters = emptyList(),
                 qualities = emptyList(),
                 selectedQualityLabel = "Offline (${item.format})",
+                playbackError = null,
+                useWebFallback = false,
+                activeVideoIdForWeb = null,
             )
         }
     }
@@ -470,23 +638,23 @@ class PlayerController(
         val resumePos = player.currentPosition
         val wasPlaying = player.playWhenReady
 
-        val metadata = MediaMetadata.Builder()
-            .setTitle(detail.video.title)
-            .setArtist(detail.video.channelName)
-            .setArtworkUri(detail.video.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
-            .build()
+        val idx = candidateUrls.indexOf(option.url)
+        if (idx >= 0) currentCandidateIndex = idx
 
-        val mediaItem = MediaItem.Builder()
-            .setMediaId(detail.video.videoId)
-            .setUri(option.url)
-            .setMediaMetadata(metadata)
-            .build()
+        prepareCandidateStream(
+            detail = detail,
+            url = option.url,
+            resumePositionMs = resumePos,
+            autoPlay = wasPlaying,
+        )
 
-        player.setMediaItem(mediaItem, resumePos)
-        player.prepare()
-        player.playWhenReady = wasPlaying
-
-        _uiState.update { it.copy(selectedQualityLabel = option.label) }
+        _uiState.update {
+            it.copy(
+                selectedQualityLabel = option.label,
+                playbackError = null,
+                useWebFallback = false,
+            )
+        }
     }
 
     fun release() {
@@ -609,5 +777,42 @@ class PlayerController(
 
     companion object {
         private const val SKIP_TOAST_DURATION_MS = 4500L
+
+        internal fun buildCandidateUrls(detail: VideoDetail, isAudioMode: Boolean): List<String> {
+            return buildList {
+                if (isAudioMode && !detail.audioUrl.isNullOrBlank()) {
+                    add(detail.audioUrl)
+                }
+                detail.streamUrl?.takeIf { it.isNotBlank() }?.let(::add)
+                detail.hlsUrl?.takeIf { it.isNotBlank() }?.let(::add)
+                detail.fallbackStreamUrls.forEach { if (it.isNotBlank()) add(it) }
+                detail.qualities.forEach { if (it.url.isNotBlank()) add(it.url) }
+                detail.audioUrl?.takeIf { it.isNotBlank() }?.let(::add)
+            }.distinct()
+        }
+
+        internal fun resolveUserAgentForUrl(url: String, preferredUserAgent: String?): String {
+            val lower = url.lowercase()
+            return when {
+                lower.contains("c=ios") || lower.contains("hls_variant") || lower.contains("hls_playlist") ->
+                    YouTubeRepository.IOS_USER_AGENT
+                lower.contains("c=android_vr") ->
+                    YouTubeRepository.ANDROID_VR_USER_AGENT
+                lower.contains("c=android") ->
+                    YouTubeRepository.ANDROID_USER_AGENT
+                lower.contains("googlevideo.com") ->
+                    preferredUserAgent?.takeIf { it.isNotBlank() } ?: YouTubeRepository.IOS_USER_AGENT
+                else ->
+                    YouTubeRepository.WEB_USER_AGENT
+            }
+        }
+
+        internal fun isHlsUrl(url: String): Boolean {
+            val lower = url.lowercase()
+            return lower.contains(".m3u8") ||
+                lower.contains("hls_variant") ||
+                lower.contains("hls_playlist") ||
+                lower.contains("/manifest/hls")
+        }
     }
 }

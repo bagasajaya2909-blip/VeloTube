@@ -38,6 +38,17 @@ class GoogleYouTubeAuthManager(context: Context) {
         GoogleSignIn.getClient(appContext, signInOptions)
     }
 
+    private val basicSignInOptions: GoogleSignInOptions by lazy {
+        GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestProfile()
+            .build()
+    }
+
+    private val basicSignInClient: GoogleSignInClient by lazy {
+        GoogleSignIn.getClient(appContext, basicSignInOptions)
+    }
+
     @Volatile
     private var cachedToken: String? = null
 
@@ -49,6 +60,8 @@ class GoogleYouTubeAuthManager(context: Context) {
     }
 
     fun buildSignInIntent(): Intent = signInClient.signInIntent
+
+    fun buildBasicSignInIntent(): Intent = basicSignInClient.signInIntent
 
     fun handleSignInResult(data: Intent?): Result<GoogleAccountState> {
         return runCatching {
@@ -109,7 +122,9 @@ class GoogleYouTubeAuthManager(context: Context) {
         invalidateToken()
         suspendCancellableCoroutine<Unit> { cont ->
             signInClient.signOut().addOnCompleteListener {
-                if (cont.isActive) cont.resume(Unit)
+                basicSignInClient.signOut().addOnCompleteListener {
+                    if (cont.isActive) cont.resume(Unit)
+                }
             }
         }
     }
@@ -126,5 +141,29 @@ class GoogleYouTubeAuthManager(context: Context) {
 
     companion object {
         const val YOUTUBE_FULL_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+
+        fun shouldFallbackToBasicSignIn(err: Throwable): Boolean {
+            return err is ApiException && (err.statusCode == 10 || err.statusCode == 12500)
+        }
+
+        fun isUserCancelled(err: Throwable): Boolean {
+            if (err is ApiException && err.statusCode == 12501) return true
+            val msg = err.message.orEmpty()
+            return msg.contains("12501") || msg.contains("cancel", ignoreCase = true)
+        }
+
+        fun formatSignInError(err: Throwable): String {
+            return if (err is ApiException) {
+                when (err.statusCode) {
+                    10 -> "Konfigurasi OAuth / SHA-1 belum cocok (kode 10)."
+                    7 -> "Koneksi internet bermasalah (kode 7)."
+                    12500 -> "Google Sign-In gagal memverifikasi akun (kode 12500)."
+                    12501 -> "Login Google dibatalkan."
+                    else -> "Login Google gagal (kode ${err.statusCode})."
+                }
+            } else {
+                err.message ?: "Login Google gagal."
+            }
+        }
     }
 }

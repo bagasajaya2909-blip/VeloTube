@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -18,49 +19,88 @@ import kotlin.random.Random
 
 class YouTubeRepositoryCacheTest {
 
-    private fun fakeSearchPayload(videoIdPrefix: String, batch: Int): String = """
+    private fun fakeInnerTubeSearchPayload(videoIdPrefix: String, batch: Int): String = """
         {
-          "items": [
-            {
-              "type": "stream",
-              "url": "/watch?v=${videoIdPrefix}${batch}000001",
-              "title": "Video Batch $batch #1",
-              "uploaderName": "Channel A",
-              "uploaderUrl": "/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw",
-              "duration": 120,
-              "views": 1000
-            },
-            {
-              "type": "stream",
-              "url": "/watch?v=${videoIdPrefix}${batch}000002",
-              "title": "Video Batch $batch #2",
-              "uploaderName": "Channel B",
-              "uploaderUrl": "/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw",
-              "duration": 240,
-              "views": 5000
+          "contents": {
+            "twoColumnSearchResultsRenderer": {
+              "primaryContents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "itemSectionRenderer": {
+                        "contents": [
+                          {
+                            "videoRenderer": {
+                              "videoId": "${videoIdPrefix}${batch}000001",
+                              "title": { "runs": [ { "text": "Video Batch $batch #1" } ] },
+                              "ownerText": {
+                                "runs": [
+                                  {
+                                    "text": "Channel A",
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": { "browseId": "UC_x5XG1OV2P6uZZ5FSM9Ttw" }
+                                    }
+                                  }
+                                ]
+                              },
+                              "lengthText": { "simpleText": "2:00" },
+                              "viewCountText": { "simpleText": "1.000 x ditonton" }
+                            }
+                          },
+                          {
+                            "videoRenderer": {
+                              "videoId": "${videoIdPrefix}${batch}000002",
+                              "title": { "runs": [ { "text": "Video Batch $batch #2" } ] },
+                              "ownerText": {
+                                "runs": [
+                                  {
+                                    "text": "Channel B",
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": { "browseId": "UC_x5XG1OV2P6uZZ5FSM9Ttw" }
+                                    }
+                                  }
+                                ]
+                              },
+                              "lengthText": { "simpleText": "4:00" },
+                              "viewCountText": { "simpleText": "5.000 x ditonton" }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                          "continuationCommand": { "token": "CONT_TOKEN_$batch" }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
             }
-          ]
+          }
         }
     """.trimIndent()
 
     @Test
-    fun forceRefreshBypassesCacheAndSendsNoCacheHeader() = runBlocking {
+    fun forceRefreshBypassesCacheAndRotatesQuery() = runBlocking {
         val hitCount = AtomicInteger(0)
-        val recordedUrls = CopyOnWriteArrayList<String>()
-        val recordedCacheControls = CopyOnWriteArrayList<String?>()
+        val recordedBodies = CopyOnWriteArrayList<String>()
 
         val fakeClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
                 val batch = hitCount.incrementAndGet()
-                recordedUrls.add(req.url.toString())
-                recordedCacheControls.add(req.header("Cache-Control"))
+                val bodyBuf = Buffer()
+                req.body?.writeTo(bodyBuf)
+                recordedBodies.add(bodyBuf.readUtf8())
                 Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(fakeSearchPayload("vid_", batch).toResponseBody("application/json".toMediaType()))
+                    .body(fakeInnerTubeSearchPayload("vid_", batch).toResponseBody("application/json".toMediaType()))
                     .build()
             }
             .build()
@@ -81,14 +121,10 @@ class YouTubeRepositoryCacheTest {
         assertEquals(1, hitCount.get())
         assertEquals(first, cached)
 
-        // forceRefresh bypasses cache, sends no-cache header, rotates query suffix
+        // forceRefresh bypasses cache and rotates discovery query suffix
         val refreshed = repo.getHomeFeed(category = HomeCategory.ALL, topic = "musik", forceRefresh = true)
         assertEquals(2, hitCount.get())
-        assertTrue(
-            "Expected Cache-Control header to contain no-cache",
-            recordedCacheControls.last()?.contains("no-cache") == true
-        )
-        assertNotEquals("Expected rotated discovery query URL on forceRefresh", recordedUrls[0], recordedUrls[1])
+        assertNotEquals("Expected rotated discovery query body on forceRefresh", recordedBodies[0], recordedBodies[1])
         assertNotEquals("Expected fresh batch of videos after forceRefresh", first.map { it.videoId }.toSet(), refreshed.map { it.videoId }.toSet())
     }
 
@@ -103,7 +139,7 @@ class YouTubeRepositoryCacheTest {
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(fakeSearchPayload("srch", batch).toResponseBody("application/json".toMediaType()))
+                    .body(fakeInnerTubeSearchPayload("srch", batch).toResponseBody("application/json".toMediaType()))
                     .build()
             }
             .build()
@@ -115,13 +151,15 @@ class YouTubeRepositoryCacheTest {
             random = Random(7)
         )
 
-        val r1 = repo.search("kotlin compose", forceRefresh = false)
-        val r2 = repo.search("kotlin compose", forceRefresh = false)
+        val r1 = repo.searchPage("kotlin compose", forceRefresh = false)
+        val r2 = repo.searchPage("kotlin compose", forceRefresh = false)
         assertEquals(1, hitCount.get())
-        assertEquals(r1, r2)
+        assertEquals(r1.items, r2.items)
+        assertEquals("CONT_TOKEN_1", r1.nextToken)
 
-        val r3 = repo.search("kotlin compose", forceRefresh = true)
+        val r3 = repo.searchPage("kotlin compose", forceRefresh = true)
         assertEquals(2, hitCount.get())
-        assertNotEquals(r1.map { it.videoId }.toSet(), r3.map { it.videoId }.toSet())
+        assertNotEquals(r1.items.map { it.videoId }.toSet(), r3.items.map { it.videoId }.toSet())
+        assertTrue(r3.nextToken == "CONT_TOKEN_2")
     }
 }

@@ -95,6 +95,8 @@ data class LibraryYouUiState(
     val googleAccount: GoogleAccountState? = null,
     val isSyncingYouTube: Boolean = false,
     val syncedPlaylists: List<SyncedYouTubePlaylist> = emptyList(),
+    val lastYouTubeSyncMs: Long = 0L,
+    val syncErrorMessage: String? = null,
     val updateRelease: AppReleaseInfo? = null,
     val isCheckingUpdate: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -316,6 +318,33 @@ fun LibraryYouScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
+                        }
+
+                        if (uiState.lastYouTubeSyncMs > 0L && uiState.syncErrorMessage.isNullOrBlank()) {
+                            val formattedTime = remember(uiState.lastYouTubeSyncMs) {
+                                java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale("id", "ID"))
+                                    .format(java.util.Date(uiState.lastYouTubeSyncMs))
+                            }
+                            Text(
+                                text = "Sinkron terakhir: $formattedTime • ${uiState.syncedPlaylists.size} playlist tersimpan",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    uiState.syncErrorMessage?.takeIf { it.isNotBlank() }?.let { errText ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = errText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
                         }
                     }
                 }

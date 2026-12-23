@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -50,10 +52,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.velotube.player.core.model.HomeCategory
 import app.velotube.player.core.model.VideoItem
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 data class HomeUiState(
     val videos: List<VideoItem> = emptyList(),
@@ -75,12 +80,14 @@ data class HomeUiState(
     val watchedProgressMap: Map<String, Float> = emptyMap(),
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val errorMessage: String? = null,
 )
 
 /**
- * Stateless Home feed screen with PullToRefreshBox, sticky search bar + recent searches dropdown,
- * horizontal HomeCategory FilterChips + 1-tap refresh button, shimmer skeleton, and retry state.
+ * Stateless Home feed screen with PullToRefreshBox, infinite scroll pagination, sticky search bar
+ * + recent searches dropdown, horizontal HomeCategory FilterChips + 1-tap refresh button, shimmer
+ * skeleton, and retry state.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,6 +103,7 @@ fun HomeScreen(
     onShare: (VideoItem) -> Unit,
     onNotInterested: (VideoItem) -> Unit,
     onBlockChannel: (VideoItem) -> Unit,
+    onLoadMore: () -> Unit = {},
     onChannelClick: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -316,7 +324,28 @@ fun HomeScreen(
                 }
 
                 else -> {
+                    val listState = rememberLazyListState()
+                    LaunchedEffect(listState, uiState.videos.size, uiState.isLoadingMore, uiState.isLoading) {
+                        snapshotFlow {
+                            val layoutInfo = listState.layoutInfo
+                            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                            lastVisible to layoutInfo.totalItemsCount
+                        }
+                            .distinctUntilChanged()
+                            .collect { (lastVisible, totalItems) ->
+                                if (totalItems > 0 &&
+                                    lastVisible >= totalItems - 4 &&
+                                    !uiState.isLoading &&
+                                    !uiState.isRefreshing &&
+                                    !uiState.isLoadingMore
+                                ) {
+                                    onLoadMore()
+                                }
+                            }
+                    }
+
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
                     ) {
@@ -335,6 +364,30 @@ fun HomeScreen(
                                 onBlockChannel = onBlockChannel,
                                 onChannelClick = onChannelClick,
                             )
+                        }
+
+                        if (uiState.isLoadingMore) {
+                            item(key = "loading_more", contentType = "loading_footer") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 20.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Memuat video lainnya...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

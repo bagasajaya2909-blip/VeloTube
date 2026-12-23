@@ -1,5 +1,6 @@
 package app.velotube.player.feature.player
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -7,6 +8,10 @@ import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -212,6 +217,54 @@ fun VeloPlayerStage(
             .fillMaxWidth()
             .aspectRatio(16f / 9f)
             .background(Color.Black)
+    }
+
+    val webVideoId = uiState.activeVideoIdForWeb ?: uiState.activeVideo?.videoId
+    if (uiState.useWebFallback && !webVideoId.isNullOrBlank()) {
+        Box(modifier = stageModifier) {
+            YouTubeWebFallbackPlayer(
+                videoId = webVideoId,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Minimal top-left minimize button so user can collapse without blocking WebView controls
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (onMinimize != null) {
+                    IconButton(
+                        onClick = onMinimize,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.62f)),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Perkecil",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.Black.copy(alpha = 0.62f),
+                    modifier = Modifier.clickable { controller.retryNativePlayback() },
+                ) {
+                    Text(
+                        text = "Mode Web • Coba Native",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+        return
     }
 
     Box(
@@ -1069,4 +1122,92 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun YouTubeWebFallbackPlayer(
+    videoId: String,
+    modifier: Modifier = Modifier,
+) {
+    val safeId = remember(videoId) { videoId.replace(Regex("[^a-zA-Z0-9_-]"), "") }
+    val html = remember(safeId) {
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+            iframe { width: 100%; height: 100%; border: 0; }
+          </style>
+        </head>
+        <body>
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/$safeId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen>
+          </iframe>
+        </body>
+        </html>
+        """.trimIndent()
+    }
+
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(safeId) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    AndroidView(
+        modifier = modifier.background(Color.Black),
+        factory = { ctx ->
+            WebView(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundColor(android.graphics.Color.BLACK)
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    mediaPlaybackRequiresUserGesture = false
+                    loadWithOverviewMode = true
+                    useWideViewPort = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                }
+                webChromeClient = WebChromeClient()
+                webViewClient = WebViewClient()
+                loadDataWithBaseURL(
+                    "https://www.youtube-nocookie.com",
+                    html,
+                    "text/html",
+                    "utf-8",
+                    null,
+                )
+                webViewRef = this
+            }
+        },
+        update = { wv ->
+            if (wv.tag != safeId) {
+                wv.tag = safeId
+                wv.loadDataWithBaseURL(
+                    "https://www.youtube-nocookie.com",
+                    html,
+                    "text/html",
+                    "utf-8",
+                    null,
+                )
+            }
+        },
+    )
 }

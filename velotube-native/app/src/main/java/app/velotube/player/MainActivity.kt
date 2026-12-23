@@ -42,7 +42,13 @@ class MainActivity : ComponentActivity() {
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        viewModel.onGoogleSignInResult(result.data)
+        viewModel.onGoogleSignInResult(result.data, isFallback = false)
+    }
+
+    private val basicGoogleSignInLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        viewModel.onGoogleSignInResult(result.data, isFallback = true)
     }
 
     private val youtubeConsentLauncher = registerForActivityResult(
@@ -77,6 +83,12 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(viewModel) {
                 viewModel.consentIntentEvents.collect { intent ->
                     youtubeConsentLauncher.launch(intent)
+                }
+            }
+
+            LaunchedEffect(viewModel) {
+                viewModel.basicSignInFallbackEvents.collect {
+                    basicGoogleSignInLauncher.launch(appContainer.authManager.buildBasicSignInIntent())
                 }
             }
 

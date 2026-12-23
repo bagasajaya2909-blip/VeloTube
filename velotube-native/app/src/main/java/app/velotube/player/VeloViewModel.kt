@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
 import app.velotube.player.core.auth.ConsentRequiredException
+import app.velotube.player.core.auth.GoogleYouTubeAuthManager
 import app.velotube.player.core.database.BlockedChannelEntity
 import app.velotube.player.core.database.HiddenVideoEntity
 import app.velotube.player.core.database.ProfileEntity
@@ -55,6 +56,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 enum class VeloTab(val label: String) {
     HOME("Beranda"),
@@ -78,6 +81,7 @@ class VeloViewModel(
     private val downloadRepository = container.downloadRepository
     private val updateChecker = container.appUpdateChecker
     val playerController = container.playerController
+    private val playlistJson = Json { ignoreUnknownKeys = true }
 
     private val _selectedTab = MutableStateFlow(VeloTab.HOME)
     val selectedTab: StateFlow<VeloTab> = _selectedTab.asStateFlow()
@@ -121,10 +125,17 @@ class VeloViewModel(
     private val _consentIntentEvents = MutableSharedFlow<Intent>(extraBufferCapacity = 2)
     val consentIntentEvents: SharedFlow<Intent> = _consentIntentEvents.asSharedFlow()
 
+    private val _basicSignInFallbackEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val basicSignInFallbackEvents: SharedFlow<Unit> = _basicSignInFallbackEvents.asSharedFlow()
+
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
     private var rawHomeVideos: List<VideoItem> = emptyList()
+    private var homeContinuationToken: String? = null
+    private var homePageIndex: Int = 0
+    private var shortsContinuationToken: String? = null
+    private var shortsPageIndex: Int = 0
     private var hiddenVideoIds: Set<String> = emptySet()
     private var blockedChannelKeys: Set<String> = emptySet()
     private var subscribedChannelIds: Set<String> = emptySet()
@@ -137,7 +148,9 @@ class VeloViewModel(
 
     private var profileObserveJob: Job? = null
     private var homeLoadJob: Job? = null
+    private var homeLoadMoreJob: Job? = null
     private var shortsLoadJob: Job? = null
+    private var shortsLoadMoreJob: Job? = null
     private var subscriptionsLoadJob: Job? = null
     private var watchLoadJob: Job? = null
 
@@ -178,6 +191,10 @@ class VeloViewModel(
                     ?: profiles.firstOrNull()
                     ?: YouTubeProfile(id = VeloPreferencesState.DEFAULT_PROFILE_ID, name = "Utama")
 
+                val persistedPlaylists = runCatching {
+                    playlistJson.decodeFromString<List<SyncedYouTubePlaylist>>(prefs.syncedPlaylistsJson)
+                }.getOrDefault(emptyList())
+
                 _libraryState.update { current ->
                     current.copy(
                         activeProfile = activeProfile,
@@ -188,6 +205,12 @@ class VeloViewModel(
                         dynamicColorEnabled = prefs.useDynamicColor,
                         selectedAccent = prefs.accentKey,
                         sponsorBlockEnabled = prefs.sponsorBlockEnabled,
+                        syncedPlaylists = if (persistedPlaylists.isNotEmpty() || current.googleAccount == null) {
+                            persistedPlaylists
+                        } else {
+                            current.syncedPlaylists
+                        },
+                        lastYouTubeSyncMs = prefs.lastYouTubeSyncMs,
                     )
                 }
 
@@ -332,6 +355,9 @@ class VeloViewModel(
     // region Home & Search
     fun loadHomeFeed(forceRefresh: Boolean = false) {
         homeLoadJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        homeContinuationToken = null
+        homePageIndex = 0
         homeLoadJob = viewModelScope.launch {
             val current = _homeState.value
             val query = current.searchQuery.trim()
@@ -340,27 +366,37 @@ class VeloViewModel(
                 it.copy(
                     isLoading = if (forceRefresh) false else it.videos.isEmpty(),
                     isRefreshing = forceRefresh,
+                    isLoadingMore = false,
                     errorMessage = null,
                 )
             }
             runCatching {
                 if (query.isNotEmpty()) {
-                    repository.search(query = query, forceRefresh = forceRefresh)
+                    repository.searchPage(
+                        query = query,
+                        continuationToken = null,
+                        forceRefresh = forceRefresh,
+                    )
                 } else {
-                    repository.getHomeFeed(
+                    repository.getHomeFeedPage(
                         category = current.selectedCategory,
                         topic = topic,
+                        continuationToken = null,
+                        pageIndex = 0,
                         forceRefresh = forceRefresh,
                     )
                 }
-            }.onSuccess { items ->
-                rawHomeVideos = items
+            }.onSuccess { page ->
+                rawHomeVideos = page.items.distinctBy { it.videoId }
+                homeContinuationToken = page.nextToken
+                homePageIndex = 1
                 applyHomeFilters()
                 _homeState.update {
                     it.copy(
                         isLoading = false,
                         isRefreshing = false,
-                        errorMessage = if (items.isEmpty()) "Belum ada video ditemukan." else null,
+                        isLoadingMore = false,
+                        errorMessage = if (page.items.isEmpty()) "Belum ada video ditemukan." else null,
                     )
                 }
             }.onFailure { err ->
@@ -368,9 +404,62 @@ class VeloViewModel(
                     it.copy(
                         isLoading = false,
                         isRefreshing = false,
+                        isLoadingMore = false,
                         errorMessage = err.message ?: "Gagal memuat beranda.",
                     )
                 }
+            }
+        }
+    }
+
+    fun loadMoreHomeFeed() {
+        if (_homeState.value.isLoading || _homeState.value.isRefreshing || _homeState.value.isLoadingMore) return
+        if (rawHomeVideos.isEmpty()) return
+        homeLoadMoreJob?.cancel()
+        homeLoadMoreJob = viewModelScope.launch {
+            val current = _homeState.value
+            val query = current.searchQuery.trim()
+            val topic = _libraryState.value.activeProfile?.homeTopic ?: "trending indonesia"
+            val token = homeContinuationToken
+            val nextPageIndex = homePageIndex
+            _homeState.update { it.copy(isLoadingMore = true) }
+
+            runCatching {
+                if (query.isNotEmpty()) {
+                    val effectiveQuery = if (token.isNullOrBlank()) {
+                        val suffix = listOf("terbaru", "viral", "2026", "review", "lengkap")[nextPageIndex % 5]
+                        "$query $suffix"
+                    } else {
+                        query
+                    }
+                    repository.searchPage(
+                        query = effectiveQuery,
+                        continuationToken = token,
+                        forceRefresh = false,
+                    )
+                } else {
+                    repository.getHomeFeedPage(
+                        category = current.selectedCategory,
+                        topic = topic,
+                        continuationToken = token,
+                        pageIndex = nextPageIndex,
+                        forceRefresh = false,
+                    )
+                }
+            }.onSuccess { page ->
+                val existingIds = rawHomeVideos.mapTo(mutableSetOf()) { it.videoId }
+                val fresh = page.items.filter { existingIds.add(it.videoId) }
+                if (fresh.isNotEmpty()) {
+                    rawHomeVideos = rawHomeVideos + fresh
+                    applyHomeFilters()
+                }
+                homeContinuationToken = page.nextToken
+                homePageIndex = nextPageIndex + 1
+                _homeState.update { it.copy(isLoadingMore = false) }
+            }.onFailure {
+                homeContinuationToken = null
+                homePageIndex = nextPageIndex + 1
+                _homeState.update { it.copy(isLoadingMore = false) }
             }
         }
     }
@@ -425,25 +514,70 @@ class VeloViewModel(
     // region Shorts
     fun loadShortsFeed(forceRefresh: Boolean = false) {
         shortsLoadJob?.cancel()
+        shortsLoadMoreJob?.cancel()
+        shortsContinuationToken = null
+        shortsPageIndex = 0
         shortsLoadJob = viewModelScope.launch {
-            _shortsState.update { it.copy(isLoading = true, errorMessage = null) }
+            _shortsState.update { it.copy(isLoading = true, isLoadingMore = false, errorMessage = null) }
             runCatching {
-                repository.getShortsFeed(forceRefresh = forceRefresh)
-            }.onSuccess { shorts ->
+                repository.getShortsFeedPage(
+                    continuationToken = null,
+                    pageIndex = 0,
+                    forceRefresh = forceRefresh,
+                )
+            }.onSuccess { page ->
+                shortsContinuationToken = page.nextToken
+                shortsPageIndex = 1
+                val unique = page.items.distinctBy { it.videoId }
                 _shortsState.update {
                     it.copy(
-                        shorts = shorts,
+                        shorts = unique,
                         isLoading = false,
-                        errorMessage = if (shorts.isEmpty()) "Shorts tidak tersedia." else null,
+                        isLoadingMore = false,
+                        errorMessage = if (unique.isEmpty()) "Shorts tidak tersedia." else null,
                     )
                 }
             }.onFailure { err ->
                 _shortsState.update {
                     it.copy(
                         isLoading = false,
+                        isLoadingMore = false,
                         errorMessage = err.message ?: "Gagal memuat Shorts.",
                     )
                 }
+            }
+        }
+    }
+
+    fun loadMoreShortsFeed() {
+        if (_shortsState.value.isLoading || _shortsState.value.isLoadingMore) return
+        if (_shortsState.value.shorts.isEmpty()) return
+        shortsLoadMoreJob?.cancel()
+        shortsLoadMoreJob = viewModelScope.launch {
+            val token = shortsContinuationToken
+            val nextPageIndex = shortsPageIndex
+            _shortsState.update { it.copy(isLoadingMore = true) }
+            runCatching {
+                repository.getShortsFeedPage(
+                    continuationToken = token,
+                    pageIndex = nextPageIndex,
+                    forceRefresh = false,
+                )
+            }.onSuccess { page ->
+                shortsContinuationToken = page.nextToken
+                shortsPageIndex = nextPageIndex + 1
+                _shortsState.update { state ->
+                    val existingIds = state.shorts.mapTo(mutableSetOf()) { it.videoId }
+                    val fresh = page.items.filter { existingIds.add(it.videoId) }
+                    state.copy(
+                        shorts = state.shorts + fresh,
+                        isLoadingMore = false,
+                    )
+                }
+            }.onFailure {
+                shortsContinuationToken = null
+                shortsPageIndex = nextPageIndex + 1
+                _shortsState.update { it.copy(isLoadingMore = false) }
             }
         }
     }
@@ -513,18 +647,12 @@ class VeloViewModel(
             val commentsDeferred = async { repository.getComments(video.videoId) }
 
             val detail = detailDeferred.await()
-            val segments = segmentsDeferred.await()
-            val dislikes: DislikeStats = dislikesDeferred.await()
-            val comments: List<YouTubeComment> = commentsDeferred.await()
-
             val effectiveVideo = detail?.video ?: video
             _watchState.update { state ->
                 if (state?.video?.videoId != video.videoId) return@update state
                 state.copy(
                     video = effectiveVideo,
                     detail = detail,
-                    dislikeStats = dislikes,
-                    comments = comments,
                     relatedVideos = detail?.related.orEmpty(),
                     chapters = detail?.chapters.orEmpty(),
                     durationSec = effectiveVideo.durationSec.toLong().coerceAtLeast(state.durationSec),
@@ -532,35 +660,72 @@ class VeloViewModel(
                 )
             }
 
-            if (detail != null && (!detail.streamUrl.isNullOrBlank() || !detail.audioUrl.isNullOrBlank() || detail.qualities.isNotEmpty())) {
-                playerController.playVideo(detail, segments)
+            // Start playback immediately — never block waiting for comments/RYD/SponsorBlock!
+            if (detail != null && (
+                    !detail.streamUrl.isNullOrBlank() ||
+                        !detail.hlsUrl.isNullOrBlank() ||
+                        !detail.audioUrl.isNullOrBlank() ||
+                        detail.fallbackStreamUrls.isNotEmpty() ||
+                        detail.qualities.isNotEmpty()
+                    )
+            ) {
+                playerController.playVideo(detail, emptyList())
             } else {
-                emitMessage("Stream video tidak tersedia saat ini.")
-            }
-
-            if (_libraryState.value.googleAccount != null) {
-                runCatching {
-                    val token = authManager.acquireYouTubeAccessToken() ?: return@runCatching
-                    val rating = youTubeAccountApi.getVideoRating(token, video.videoId)
-                    when (rating) {
-                        UserVideoRating.LIKE -> {
-                            likedVideoIds = likedVideoIds + video.videoId
-                            dislikedVideoIds = dislikedVideoIds - video.videoId
-                        }
-                        UserVideoRating.DISLIKE -> {
-                            dislikedVideoIds = dislikedVideoIds + video.videoId
-                            likedVideoIds = likedVideoIds - video.videoId
-                        }
-                        UserVideoRating.NONE -> {
-                            likedVideoIds = likedVideoIds - video.videoId
-                            dislikedVideoIds = dislikedVideoIds - video.videoId
-                        }
-                    }
-                    syncLocalRatingState(video.videoId)
-                }
+                playerController.triggerWebFallback(
+                    video = effectiveVideo,
+                    message = "Memutar menggunakan pemutar YouTube.",
+                )
             }
 
             saveWatchHistoryIfAllowed(effectiveVideo)
+
+            // Apply SponsorBlock segments dynamically once ready
+            launch {
+                val segments = runCatching { segmentsDeferred.await() }.getOrDefault(emptyList())
+                if (_watchState.value?.video?.videoId == video.videoId && segments.isNotEmpty()) {
+                    playerController.updateSponsorSegments(segments)
+                }
+            }
+
+            // Load dislikes & comments asynchronously in parallel
+            launch {
+                val dislikes = runCatching { dislikesDeferred.await() }.getOrNull() ?: return@launch
+                _watchState.update { state ->
+                    if (state?.video?.videoId != video.videoId) return@update state
+                    state.copy(dislikeStats = dislikes)
+                }
+            }
+            launch {
+                val comments = runCatching { commentsDeferred.await() }.getOrDefault(emptyList())
+                _watchState.update { state ->
+                    if (state?.video?.videoId != video.videoId) return@update state
+                    state.copy(comments = comments)
+                }
+            }
+
+            if (_libraryState.value.googleAccount != null) {
+                launch {
+                    runCatching {
+                        val token = authManager.acquireYouTubeAccessToken() ?: return@runCatching
+                        val rating = youTubeAccountApi.getVideoRating(token, video.videoId)
+                        when (rating) {
+                            UserVideoRating.LIKE -> {
+                                likedVideoIds = likedVideoIds + video.videoId
+                                dislikedVideoIds = dislikedVideoIds - video.videoId
+                            }
+                            UserVideoRating.DISLIKE -> {
+                                dislikedVideoIds = dislikedVideoIds + video.videoId
+                                likedVideoIds = likedVideoIds - video.videoId
+                            }
+                            UserVideoRating.NONE -> {
+                                likedVideoIds = likedVideoIds - video.videoId
+                                dislikedVideoIds = dislikedVideoIds - video.videoId
+                            }
+                        }
+                        syncLocalRatingState(video.videoId)
+                    }
+                }
+            }
         }
     }
 
@@ -597,7 +762,7 @@ class VeloViewModel(
 
     fun dismissMiniPlayer() {
         watchLoadJob?.cancel()
-        playerController.activePlayer?.stop()
+        playerController.stopPlayback()
         playerController.exitFullscreen()
         _watchState.value = null
         _isWatchMini.value = false
@@ -808,28 +973,42 @@ class VeloViewModel(
     }
 
     // region Google Auth & YouTube Account Sync
-    fun onGoogleSignInResult(data: Intent?) {
+    fun onGoogleSignInResult(data: Intent?, isFallback: Boolean = false) {
         authManager.handleSignInResult(data)
             .onSuccess { account ->
-                _libraryState.update { it.copy(googleAccount = account) }
+                _libraryState.update {
+                    it.copy(
+                        googleAccount = account,
+                        syncErrorMessage = null,
+                    )
+                }
                 emitMessage("Masuk sebagai ${account.displayName}")
                 syncYouTubeAccount()
             }
             .onFailure { err ->
-                val msg = err.message.orEmpty()
-                if (!msg.contains("12501") && !msg.contains("cancel", ignoreCase = true)) {
-                    emitMessage("Login Google gagal: ${msg.take(60)}")
+                if (GoogleYouTubeAuthManager.isUserCancelled(err)) return@onFailure
+                if (!isFallback && GoogleYouTubeAuthManager.shouldFallbackToBasicSignIn(err)) {
+                    emitMessage("Mengulang login Google tanpa izin awal...")
+                    _basicSignInFallbackEvents.tryEmit(Unit)
+                    return@onFailure
                 }
+                val friendly = GoogleYouTubeAuthManager.formatSignInError(err)
+                _libraryState.update { it.copy(syncErrorMessage = friendly) }
+                emitMessage(friendly)
             }
     }
 
     fun signOutGoogle() {
         viewModelScope.launch {
             authManager.signOut()
+            preferences.setSyncedPlaylistsJson("[]")
+            preferences.setLastYouTubeSyncMs(0L)
             _libraryState.update {
                 it.copy(
                     googleAccount = null,
                     syncedPlaylists = emptyList(),
+                    lastYouTubeSyncMs = 0L,
+                    syncErrorMessage = null,
                     isSyncingYouTube = false,
                 )
             }
@@ -844,7 +1023,7 @@ class VeloViewModel(
             return
         }
         viewModelScope.launch {
-            _libraryState.update { it.copy(isSyncingYouTube = true) }
+            _libraryState.update { it.copy(isSyncingYouTube = true, syncErrorMessage = null) }
             runCatching {
                 val token = authManager.acquireYouTubeAccessToken()
                     ?: error("Token akses Google tidak tersedia")
@@ -861,12 +1040,27 @@ class VeloViewModel(
                         ),
                     )
                 }
+                currentSubscriptions = payload.subscriptions.ifEmpty { currentSubscriptions }
+                subscribedChannelIds = subscribedChannelIds + payload.subscriptions.map { it.channelId }
                 likedVideoIds = likedVideoIds + payload.likedVideos.map { it.videoId }
+
+                val nowMs = System.currentTimeMillis()
+                runCatching {
+                    val encoded = playlistJson.encodeToString(payload.playlists)
+                    preferences.setSyncedPlaylistsJson(encoded)
+                    preferences.setLastYouTubeSyncMs(nowMs)
+                }
+
                 _libraryState.update {
                     it.copy(
                         isSyncingYouTube = false,
                         syncedPlaylists = payload.playlists,
+                        lastYouTubeSyncMs = nowMs,
+                        syncErrorMessage = null,
                     )
+                }
+                if (payload.subscriptions.isNotEmpty()) {
+                    loadSubscriptionsFeed(forceRefresh = true)
                 }
                 emitMessage(
                     "Sinkron YouTube selesai: ${payload.subscriptions.size} channel, ${payload.playlists.size} playlist",
@@ -887,11 +1081,21 @@ class VeloViewModel(
             if (err.code == YouTubeApiErrorCode.UNAUTHORIZED) {
                 authManager.invalidateToken()
             }
-            if (!silent) emitMessage(err.message)
+            val displayMsg = if (err.code == YouTubeApiErrorCode.API_NOT_ENABLED) {
+                "${err.message} (Aktifkan YouTube Data API v3 di Google Cloud Console project velotube-d9af7)"
+            } else {
+                err.message
+            }
+            if (!silent) {
+                _libraryState.update { it.copy(syncErrorMessage = displayMsg) }
+                emitMessage(displayMsg)
+            }
             return
         }
         if (!silent) {
-            emitMessage(err.message ?: "Gagal terhubung ke akun YouTube")
+            val fallbackMsg = err.message ?: "Gagal terhubung ke akun YouTube"
+            _libraryState.update { it.copy(syncErrorMessage = fallbackMsg) }
+            emitMessage(fallbackMsg)
         }
     }
     // endregion

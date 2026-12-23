@@ -113,6 +113,8 @@ data class VideoDetail(
     val streamUrl: String? = null,
     val audioUrl: String? = null,
     val hlsUrl: String? = null,
+    val streamUserAgent: String? = null,
+    val fallbackStreamUrls: List<String> = emptyList(),
     val qualities: List<VideoQualityOption> = emptyList(),
     val chapters: List<VideoChapter> = emptyList(),
     val related: List<VideoItem> = emptyList(),
@@ -121,6 +123,12 @@ data class VideoDetail(
 ) {
     val description: String get() = video.description
 }
+
+@Serializable
+data class FeedPage(
+    val items: List<VideoItem> = emptyList(),
+    val nextToken: String? = null
+)
 
 @Serializable
 data class ChannelSubscription(

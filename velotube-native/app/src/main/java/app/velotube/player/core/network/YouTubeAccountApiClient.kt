@@ -54,18 +54,60 @@ class YouTubeAccountApiClient(
 
     suspend fun fetchAccountData(accessToken: String): YouTubeAccountSyncPayload =
         withContext(Dispatchers.IO) {
-            val subsJson = getJson(
-                "/subscriptions?part=snippet&mine=true&maxResults=50&order=alphabetical",
-                accessToken,
-            )
-            val playlistsJson = runCatching {
-                getJson("/playlists?part=snippet,contentDetails&mine=true&maxResults=25", accessToken)
-            }.getOrNull()
-            val likedJson = runCatching {
-                getJson("/videos?part=snippet,contentDetails&myRating=like&maxResults=50", accessToken)
-            }.getOrNull()
+            val subscriptions = mutableListOf<ChannelSubscription>()
+            val seenChannels = mutableSetOf<String>()
+            var subsPageToken: String? = null
+            var subsPages = 0
+            while (subsPages < 4) {
+                val pageParam = subsPageToken?.takeIf { it.isNotBlank() }
+                    ?.let { "&pageToken=${enc(it)}" }
+                    .orEmpty()
+                val subsJson = getJson(
+                    "/subscriptions?part=snippet&mine=true&maxResults=50&order=alphabetical$pageParam",
+                    accessToken,
+                )
+                for (ch in parseSubscriptions(subsJson)) {
+                    if (seenChannels.add(ch.channelId)) subscriptions.add(ch)
+                }
+                subsPageToken = subsJson["nextPageToken"]?.jsonPrimitive?.contentOrNull
+                subsPages++
+                if (subsPageToken.isNullOrBlank()) break
+            }
 
-            val subscriptions = parseSubscriptions(subsJson)
+            val rawPlaylists = mutableListOf<JsonObject>()
+            var plPageToken: String? = null
+            var plPages = 0
+            while (plPages < 2) {
+                val pageParam = plPageToken?.takeIf { it.isNotBlank() }
+                    ?.let { "&pageToken=${enc(it)}" }
+                    .orEmpty()
+                val plJson = try {
+                    getJson("/playlists?part=snippet,contentDetails&mine=true&maxResults=25$pageParam", accessToken)
+                } catch (apiErr: YouTubeApiException) {
+                    if (apiErr.code == YouTubeApiErrorCode.UNAUTHORIZED ||
+                        apiErr.code == YouTubeApiErrorCode.API_NOT_ENABLED
+                    ) {
+                        throw apiErr
+                    }
+                    break
+                }
+                plJson["items"]?.jsonArray?.forEach { rawPlaylists.add(it.jsonObject) }
+                plPageToken = plJson["nextPageToken"]?.jsonPrimitive?.contentOrNull
+                plPages++
+                if (plPageToken.isNullOrBlank()) break
+            }
+
+            val likedJson = try {
+                getJson("/videos?part=snippet,contentDetails&myRating=like&maxResults=50", accessToken)
+            } catch (apiErr: YouTubeApiException) {
+                if (apiErr.code == YouTubeApiErrorCode.UNAUTHORIZED ||
+                    apiErr.code == YouTubeApiErrorCode.API_NOT_ENABLED
+                ) {
+                    throw apiErr
+                }
+                null
+            }
+
             val likedVideos = likedJson?.let { parseLikedVideos(it) }.orEmpty()
             val playlists = mutableListOf<SyncedYouTubePlaylist>()
 
@@ -80,9 +122,7 @@ class YouTubeAccountApiClient(
                 )
             }
 
-            val rawPlaylists = playlistsJson?.get("items")?.jsonArray.orEmpty()
-            for (el in rawPlaylists) {
-                val obj = el.jsonObject
+            for (obj in rawPlaylists) {
                 val plId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val title = obj["snippet"]?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (plId.isBlank() || title.isBlank()) continue

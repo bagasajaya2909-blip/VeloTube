@@ -90,6 +90,7 @@ data class ShortsUiState(
     val savedVideoIds: Set<String> = emptySet(),
     val subscribedChannelIds: Set<String> = emptySet(),
     val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val errorMessage: String? = null,
 )
 
@@ -109,6 +110,7 @@ fun ShortsScreen(
     onToggleSave: (VideoItem) -> Unit,
     onShare: (VideoItem) -> Unit,
     onToggleSubscribe: (VideoItem) -> Unit,
+    onLoadMore: () -> Unit = {},
     onChannelClick: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -155,8 +157,15 @@ fun ShortsScreen(
             else -> {
                 val pagerState = rememberPagerState(pageCount = { uiState.shorts.size })
 
-                LaunchedEffect(pagerState.currentPage, uiState.shorts) {
+                LaunchedEffect(pagerState.currentPage, uiState.shorts.size) {
                     uiState.shorts.getOrNull(pagerState.currentPage)?.let(onActiveShortChanged)
+                    if (uiState.shorts.isNotEmpty() &&
+                        pagerState.currentPage >= uiState.shorts.size - 3 &&
+                        !uiState.isLoading &&
+                        !uiState.isLoadingMore
+                    ) {
+                        onLoadMore()
+                    }
                 }
 
                 VerticalPager(

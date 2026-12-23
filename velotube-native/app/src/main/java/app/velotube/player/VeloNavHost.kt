@@ -201,6 +201,7 @@ fun VeloNavHost(
                                 onShare = onShareVideo,
                                 onNotInterested = { viewModel.markNotInterested(it) },
                                 onBlockChannel = { viewModel.blockChannel(it) },
+                                onLoadMore = { viewModel.loadMoreHomeFeed() },
                                 onChannelClick = { channelId ->
                                     viewModel.selectSubscriptionChannel(channelId)
                                     viewModel.selectTab(VeloTab.SUBSCRIPTIONS)
@@ -217,6 +218,7 @@ fun VeloNavHost(
                                 onToggleSave = { viewModel.toggleWatchLater(it) },
                                 onShare = onShareVideo,
                                 onToggleSubscribe = { viewModel.toggleSubscribe(it) },
+                                onLoadMore = { viewModel.loadMoreShortsFeed() },
                                 onChannelClick = { channelId ->
                                     viewModel.selectSubscriptionChannel(channelId)
                                     viewModel.selectTab(VeloTab.SUBSCRIPTIONS)

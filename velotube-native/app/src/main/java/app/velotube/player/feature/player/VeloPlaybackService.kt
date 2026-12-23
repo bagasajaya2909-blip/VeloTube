@@ -5,14 +5,20 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import app.velotube.player.core.model.SponsorSegment
+import app.velotube.player.core.network.YouTubeRepository
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +35,8 @@ import kotlinx.coroutines.launch
  *
  * Features:
  * - Audio focus + MOVIE media attributes + audio-becoming-noisy handling.
+ * - Dynamic User-Agent HTTP DataSource wrapped in [DefaultDataSource] so YouTube InnerTube
+ *   (IOS HLS / ANDROID_VR / ANDROID) and offline content:// files all play reliably.
  * - Clean audio-only mode that disables the video renderer track via [TrackSelectionParameters]
  *   without interrupting audio playback.
  * - 250ms coroutine ticker enforcing SponsorBlock auto-skip (with Undo support) and A-B loop bounds.
@@ -57,6 +65,9 @@ class VeloPlaybackService : MediaSessionService() {
     @Volatile
     private var isAudioOnlyMode: Boolean = false
 
+    @Volatile
+    private var streamUserAgent: String = YouTubeRepository.IOS_USER_AGENT
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -66,7 +77,20 @@ class VeloPlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val dynamicHttpFactory = DataSource.Factory {
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(streamUserAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(15_000)
+                .createDataSource()
+        }
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(this, dynamicHttpFactory),
+        )
+
         val exoPlayer = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -126,6 +150,13 @@ class VeloPlaybackService : MediaSessionService() {
         mediaSession = null
         player = null
         super.onDestroy()
+    }
+
+    /** Updates the User-Agent used by future HTTP stream requests (IOS / ANDROID_VR / ANDROID / WEB). */
+    fun setStreamUserAgent(userAgent: String) {
+        if (userAgent.isNotBlank()) {
+            streamUserAgent = userAgent
+        }
     }
 
     /** Replaces the active SponsorBlock segments and resets skip history for the new video. */
