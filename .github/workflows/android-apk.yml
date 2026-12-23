@@ -1,10 +1,13 @@
-name: Build Android APK
+name: Build & Release Android APK
 
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -34,35 +37,76 @@ jobs:
       - name: Build mobile web bundle & sync Capacitor
         run: npm run cap:sync
 
-      - name: Assemble Android Debug APK
-        run: chmod +x android/gradlew && ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleDebug
-
-      - name: Upload VeloTube Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: VeloTube-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
-
-      - name: Decode Release Keystore (when secrets are configured)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      - name: Prepare Release Keystore
+        id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/velotube-release.jks"
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/velotube-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "ks_alias=$ANDROID_KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$ANDROID_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=persistent" >> "$GITHUB_OUTPUT"
+          else
+            EPHEMERAL_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::$EPHEMERAL_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias velotube \
+              -storepass "$EPHEMERAL_PASS" -keypass "$EPHEMERAL_PASS" \
+              -dname "CN=VeloTube, OU=Mobile, O=VeloTube, L=Jakarta, ST=DKI Jakarta, C=ID" >/dev/null 2>&1
+            echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=$EPHEMERAL_PASS" >> "$GITHUB_OUTPUT"
+            echo "ks_alias=velotube" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$EPHEMERAL_PASS" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=ephemeral" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Assemble Signed Release APK
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
-          VELOTUBE_KEYSTORE_PATH: ${{ runner.temp }}/velotube-release.jks
-          VELOTUBE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          VELOTUBE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          VELOTUBE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleRelease
+          VELOTUBE_KEYSTORE_PATH: ${{ steps.keystore.outputs.ks_path }}
+          VELOTUBE_KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.ks_pass }}
+          VELOTUBE_KEY_ALIAS: ${{ steps.keystore.outputs.ks_alias }}
+          VELOTUBE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
+        run: |
+          chmod +x android/gradlew
+          ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleRelease
+          cp android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/VeloTube-release.apk"
 
-      - name: Upload VeloTube Release APK
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      - name: Upload VeloTube Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: VeloTube-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: ${{ runner.temp }}/VeloTube-release.apk
           retention-days: 90
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          SIGNING_MODE: ${{ steps.keystore.outputs.signing_mode }}
+        run: |
+          NOTES="## VeloTube ${TAG_NAME} (Android Release APK)
+
+          Aplikasi Android **VeloTube** 100% mandiri (tanpa server luar) berbasis Capacitor + native HTTP (\`CapacitorHttp\`).
+
+          ### Instalasi
+          1. Unduh **\`VeloTube-release.apk\`** dari daftar Assets di bawah.
+          2. Pasang langsung di perangkat Android Anda.
+          3. *(Jika sebelumnya memasang build dengan kunci signing berbeda, uninstall versi lama terlebih dahulu.)*"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$RUNNER_TEMP/VeloTube-release.apk" --clobber
+          else
+            gh release create "$TAG_NAME" "$RUNNER_TEMP/VeloTube-release.apk" \
+              --title "VeloTube ${TAG_NAME} (Android Release APK)" \
+              --notes "$NOTES"
+          fi
