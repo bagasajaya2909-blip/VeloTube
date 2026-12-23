@@ -16,26 +16,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck and test
-        run: npm run typecheck && npm test
-
-      - name: Build mobile web bundle & sync Capacitor
-        run: npm run cap:sync
+      - name: Run Native Unit Tests
+        run: |
+          chmod +x velotube-native/gradlew
+          ./velotube-native/gradlew -p velotube-native testDebugUnitTest --no-daemon
 
       - name: Prepare Release Keystore
         id: keystore
@@ -69,16 +59,17 @@ jobs:
             echo "signing_mode=ephemeral" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Assemble Signed Release APK
+      - name: Assemble Signed Native Release APK
         env:
           VELOTUBE_KEYSTORE_PATH: ${{ steps.keystore.outputs.ks_path }}
           VELOTUBE_KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.ks_pass }}
+          VELOTUBE_KEYSTORE_ALIAS: ${{ steps.keystore.outputs.ks_alias }}
+          VELOTUBE_KEYSTORE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
           VELOTUBE_KEY_ALIAS: ${{ steps.keystore.outputs.ks_alias }}
           VELOTUBE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
         run: |
-          chmod +x android/gradlew
-          ./android/gradlew -p android --init-script maven-mirror.init.gradle assembleRelease
-          cp android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/VeloTube-release.apk"
+          ./velotube-native/gradlew -p velotube-native assembleRelease --no-daemon
+          cp velotube-native/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/VeloTube-release.apk"
 
       - name: Upload VeloTube Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -92,21 +83,25 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
-          SIGNING_MODE: ${{ steps.keystore.outputs.signing_mode }}
         run: |
-          NOTES="## VeloTube ${TAG_NAME} (Android Release APK)
+          NOTES="## VeloTube ${TAG_NAME} (Native Android Kotlin + Jetpack Compose)
 
-          Aplikasi Android **VeloTube** 100% mandiri (tanpa server luar) berbasis Capacitor + native HTTP (\`CapacitorHttp\`).
+          Aplikasi Android **VeloTube** 100% Native berbasis **Kotlin + Jetpack Compose + Media3 ExoPlayer + Room**.
+
+          ### Fitur Utama
+          - Pemutar native Media3 ExoPlayer (PiP, Background Audio Service, MediaSession, SponsorBlock, Return YouTube Dislike, A-B Loop, gesture usap kecerahan/volume & 2x long-press)
+          - Login Google & Sinkron YouTube 2 Arah (Playlist, Langganan, Like/Dislike, Komentar + Balas)
+          - Downloader Video MP4 / Audio M4A + Pustaka Offline langsung putar di Media3
+          - In-App Auto-Updater (cek & unduh rilis APK terbaru langsung dari aplikasi)
 
           ### Instalasi
           1. Unduh **\`VeloTube-release.apk\`** dari daftar Assets di bawah.
-          2. Pasang langsung di perangkat Android Anda.
-          3. *(Jika sebelumnya memasang build dengan kunci signing berbeda, uninstall versi lama terlebih dahulu.)*"
+          2. Pasang langsung menimpa versi sebelumnya tanpa perlu uninstall."
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "$RUNNER_TEMP/VeloTube-release.apk" --clobber
           else
             gh release create "$TAG_NAME" "$RUNNER_TEMP/VeloTube-release.apk" \
-              --title "VeloTube ${TAG_NAME} (Android Release APK)" \
+              --title "VeloTube ${TAG_NAME} (Native Compose APK)" \
               --notes "$NOTES"
           fi

@@ -1,0 +1,324 @@
+package app.velotube.player.feature.player
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Bundle
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import app.velotube.player.core.model.SponsorSegment
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground-capable Media3 [MediaSessionService] that owns the single [ExoPlayer] instance.
+ *
+ * Features:
+ * - Audio focus + MOVIE media attributes + audio-becoming-noisy handling.
+ * - Clean audio-only mode that disables the video renderer track via [TrackSelectionParameters]
+ *   without interrupting audio playback.
+ * - 250ms coroutine ticker enforcing SponsorBlock auto-skip (with Undo support) and A-B loop bounds.
+ */
+@UnstableApi
+class VeloPlaybackService : MediaSessionService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var player: ExoPlayer? = null
+    private var mediaSession: MediaSession? = null
+    private var tickerJob: Job? = null
+
+    @Volatile
+    private var sponsorSegments: List<SponsorSegment> = emptyList()
+
+    private val skippedSegmentIds: MutableSet<String> = mutableSetOf()
+    private val bypassedSegmentIds: MutableSet<String> = mutableSetOf()
+
+    @Volatile
+    private var abStartMs: Long? = null
+
+    @Volatile
+    private var abEndMs: Long? = null
+
+    @Volatile
+    private var isAudioOnlyMode: Boolean = false
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val exoPlayer = ExoPlayer.Builder(this)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .apply {
+                addListener(playerListener)
+            }
+
+        player = exoPlayer
+
+        val sessionActivityIntent = packageManager
+            .getLaunchIntentForPackage(packageName)
+            ?.apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        val sessionActivityPendingIntent = sessionActivityIntent?.let {
+            PendingIntent.getActivity(
+                this,
+                0,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        val sessionBuilder = MediaSession.Builder(this, exoPlayer)
+            .setCallback(sessionCallback)
+
+        if (sessionActivityPendingIntent != null) {
+            sessionBuilder.setSessionActivity(sessionActivityPendingIntent)
+        }
+
+        mediaSession = sessionBuilder.build()
+        startTicker()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        return mediaSession
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val currentPlayer = mediaSession?.player
+        if (currentPlayer == null || !currentPlayer.playWhenReady || currentPlayer.mediaItemCount == 0) {
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        activeInstance = null
+        sponsorSkipListener = null
+        tickerJob?.cancel()
+        tickerJob = null
+        serviceScope.cancel()
+        mediaSession?.run {
+            player.removeListener(playerListener)
+            player.release()
+            release()
+        }
+        mediaSession = null
+        player = null
+        super.onDestroy()
+    }
+
+    /** Replaces the active SponsorBlock segments and resets skip history for the new video. */
+    fun setSponsorSegments(segments: List<SponsorSegment>) {
+        sponsorSegments = segments.sortedBy { it.startSec }
+        skippedSegmentIds.clear()
+        bypassedSegmentIds.clear()
+    }
+
+    /** Enables or disables audio-only playback by detaching/re-attaching the video track. */
+    fun setAudioOnlyMode(enabled: Boolean) {
+        isAudioOnlyMode = enabled
+        val exo = player ?: return
+        exo.trackSelectionParameters = exo.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, enabled)
+            .build()
+    }
+
+    /** Configures A-B loop bounds in milliseconds. Pass nulls to disable. */
+    fun setAbLoop(startMs: Long?, endMs: Long?) {
+        abStartMs = startMs
+        abEndMs = endMs
+    }
+
+    /** Clears A-B loop bounds. */
+    fun clearAbLoop() {
+        abStartMs = null
+        abEndMs = null
+    }
+
+    /** Marks a segment as bypassed so Undo can seek back into it without immediately re-skipping. */
+    fun bypassSegment(segment: SponsorSegment) {
+        bypassedSegmentIds.add(segment.uuid)
+        skippedSegmentIds.remove(segment.uuid)
+    }
+
+    /** Seeks back to the beginning of a previously skipped SponsorBlock segment and bypasses it. */
+    fun undoSkip(segment: SponsorSegment) {
+        bypassSegment(segment)
+        val targetMs = (segment.startSec * 1000.0).toLong().coerceAtLeast(0L)
+        player?.seekTo(targetMs)
+    }
+
+    private fun startTicker() {
+        tickerJob?.cancel()
+        tickerJob = serviceScope.launch {
+            while (isActive) {
+                enforcePlaybackBounds()
+                delay(TICK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun enforcePlaybackBounds() {
+        val exo = player ?: return
+        if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+            return
+        }
+
+        val currentMs = exo.currentPosition
+        if (currentMs < 0L) return
+
+        // 1. A-B Loop enforcement
+        val start = abStartMs
+        val end = abEndMs
+        if (start != null && end != null && end > start && currentMs >= end) {
+            exo.seekTo(start)
+            return
+        }
+
+        // 2. SponsorBlock auto-skip enforcement
+        if (!exo.isPlaying) return
+        val currentSec = currentMs / 1000.0
+        val segments = sponsorSegments
+        for (segment in segments) {
+            if (segment.uuid in skippedSegmentIds || segment.uuid in bypassedSegmentIds) continue
+            val skipEndThreshold = (segment.endSec - SPONSOR_END_BUFFER_SEC).coerceAtLeast(segment.startSec)
+            if (currentSec >= segment.startSec && currentSec < skipEndThreshold) {
+                skippedSegmentIds.add(segment.uuid)
+                val targetMs = (segment.endSec * 1000.0).toLong().coerceAtLeast(0L)
+                exo.seekTo(targetMs)
+                notifySponsorSkipped(segment)
+                break
+            }
+        }
+    }
+
+    private fun notifySponsorSkipped(segment: SponsorSegment) {
+        sponsorSkipListener?.invoke(segment)
+        val session = mediaSession ?: return
+        val extras = Bundle().apply {
+            putString(EXTRA_SKIPPED_UUID, segment.uuid)
+            putString(EXTRA_SKIPPED_CATEGORY, segment.category)
+            putDouble(EXTRA_SKIPPED_START_SEC, segment.startSec)
+            putDouble(EXTRA_SKIPPED_END_SEC, segment.endSec)
+        }
+        session.broadcastCustomCommand(SessionCommand(CMD_SPONSOR_SKIPPED, extras), extras)
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                skippedSegmentIds.clear()
+                bypassedSegmentIds.clear()
+            }
+        }
+    }
+
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                .buildUpon()
+                .add(SessionCommand(CMD_SET_AUDIO_MODE, Bundle.EMPTY))
+                .add(SessionCommand(CMD_SET_AB_LOOP, Bundle.EMPTY))
+                .add(SessionCommand(CMD_CLEAR_AB_LOOP, Bundle.EMPTY))
+                .add(SessionCommand(CMD_BYPASS_SEGMENT, Bundle.EMPTY))
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            when (customCommand.customAction) {
+                CMD_SET_AUDIO_MODE -> {
+                    val enabled = args.getBoolean(EXTRA_AUDIO_MODE, false)
+                    setAudioOnlyMode(enabled)
+                }
+                CMD_SET_AB_LOOP -> {
+                    val start = if (args.containsKey(EXTRA_AB_START_MS)) args.getLong(EXTRA_AB_START_MS) else null
+                    val end = if (args.containsKey(EXTRA_AB_END_MS)) args.getLong(EXTRA_AB_END_MS) else null
+                    setAbLoop(start, end)
+                }
+                CMD_CLEAR_AB_LOOP -> {
+                    clearAbLoop()
+                }
+                CMD_BYPASS_SEGMENT -> {
+                    val uuid = args.getString(EXTRA_SKIPPED_UUID)
+                    val startSec = args.getDouble(EXTRA_SKIPPED_START_SEC, 0.0)
+                    val endSec = args.getDouble(EXTRA_SKIPPED_END_SEC, 0.0)
+                    val category = args.getString(EXTRA_SKIPPED_CATEGORY).orEmpty()
+                    if (!uuid.isNullOrBlank()) {
+                        undoSkip(
+                            SponsorSegment(
+                                uuid = uuid,
+                                startSec = startSec,
+                                endSec = endSec,
+                                category = category,
+                            ),
+                        )
+                    }
+                }
+                else -> {
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
+                }
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
+
+    companion object {
+        const val TICK_INTERVAL_MS = 250L
+        const val SPONSOR_END_BUFFER_SEC = 0.15
+
+        const val CMD_SET_AUDIO_MODE = "app.velotube.player.CMD_SET_AUDIO_MODE"
+        const val CMD_SET_AB_LOOP = "app.velotube.player.CMD_SET_AB_LOOP"
+        const val CMD_CLEAR_AB_LOOP = "app.velotube.player.CMD_CLEAR_AB_LOOP"
+        const val CMD_BYPASS_SEGMENT = "app.velotube.player.CMD_BYPASS_SEGMENT"
+        const val CMD_SPONSOR_SKIPPED = "app.velotube.player.CMD_SPONSOR_SKIPPED"
+
+        const val EXTRA_AUDIO_MODE = "audio_mode"
+        const val EXTRA_AB_START_MS = "ab_start_ms"
+        const val EXTRA_AB_END_MS = "ab_end_ms"
+        const val EXTRA_SKIPPED_UUID = "skipped_uuid"
+        const val EXTRA_SKIPPED_CATEGORY = "skipped_category"
+        const val EXTRA_SKIPPED_START_SEC = "skipped_start_sec"
+        const val EXTRA_SKIPPED_END_SEC = "skipped_end_sec"
+
+        @Volatile
+        var activeInstance: VeloPlaybackService? = null
+            private set
+
+        @Volatile
+        var sponsorSkipListener: ((SponsorSegment) -> Unit)? = null
+    }
+}

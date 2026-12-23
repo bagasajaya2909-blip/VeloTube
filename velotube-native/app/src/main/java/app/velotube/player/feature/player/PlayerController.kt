@@ -1,0 +1,613 @@
+package app.velotube.player.feature.player
+
+import android.content.ComponentName
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import androidx.core.content.ContextCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import androidx.media3.session.SessionToken
+import app.velotube.player.core.model.SponsorSegment
+import app.velotube.player.core.model.VideoChapter
+import app.velotube.player.core.model.VideoDetail
+import app.velotube.player.core.model.VideoItem
+import app.velotube.player.core.model.VideoQualityOption
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Immutable UI snapshot for player chrome. Note that playback position lives in a separate
+ * [PlayerController.positionMs] StateFlow so 250ms ticks never trigger root UI recomposition.
+ */
+data class PlaybackUiState(
+    val activeVideo: VideoItem? = null,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val isLooping: Boolean = false,
+    val isAudioMode: Boolean = false,
+    val isFullscreen: Boolean = false,
+    val zoomToFill: Boolean = false,
+    val isLocked: Boolean = false,
+    val sponsorSegments: List<SponsorSegment> = emptyList(),
+    val lastSkippedSegment: SponsorSegment? = null,
+    val abStartMs: Long? = null,
+    val abEndMs: Long? = null,
+    val chapters: List<VideoChapter> = emptyList(),
+    val qualities: List<VideoQualityOption> = emptyList(),
+    val selectedQualityLabel: String = "Auto",
+)
+
+/**
+ * Manages the [MediaController] connection to [VeloPlaybackService] with an immediate direct
+ * [ExoPlayer] fallback so playback works instantly even before the service connection resolves.
+ */
+@UnstableApi
+class PlayerController(
+    context: Context,
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _uiState = MutableStateFlow(PlaybackUiState())
+    val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
+
+    /** Isolated ticking position StateFlow — collect only in leaf seekbar / timer composables. */
+    private val _positionMs = MutableStateFlow(0L)
+    val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
+
+    private val _playerFlow = MutableStateFlow<Player?>(null)
+    val playerFlow: StateFlow<Player?> = _playerFlow.asStateFlow()
+
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var mediaController: MediaController? = null
+    private var fallbackPlayer: ExoPlayer? = null
+
+    private var positionTickerJob: Job? = null
+    private var skipToastJob: Job? = null
+    private var currentDetail: VideoDetail? = null
+
+    // Local SponsorBlock tracking when using fallback direct ExoPlayer
+    private val localSkippedIds = mutableSetOf<String>()
+    private val localBypassedIds = mutableSetOf<String>()
+
+    val activePlayer: Player?
+        get() = mediaController ?: fallbackPlayer
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _uiState.update { it.copy(isPlaying = isPlaying) }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val buffering = playbackState == Player.STATE_BUFFERING
+            val player = activePlayer
+            val dur = player?.duration?.takeIf { it > 0L && it != C.TIME_UNSET } ?: _uiState.value.durationMs
+            _uiState.update {
+                it.copy(
+                    isBuffering = buffering,
+                    durationMs = dur,
+                    isPlaying = player?.isPlaying == true,
+                )
+            }
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            _uiState.update { it.copy(playbackSpeed = playbackParameters.speed) }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _uiState.update { it.copy(isLooping = repeatMode == Player.REPEAT_MODE_ONE) }
+        }
+    }
+
+    private val controllerListener = object : MediaController.Listener {
+        override fun onCustomCommand(
+            controller: MediaController,
+            command: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            if (command.customAction == VeloPlaybackService.CMD_SPONSOR_SKIPPED) {
+                val uuid = args.getString(VeloPlaybackService.EXTRA_SKIPPED_UUID).orEmpty()
+                val category = args.getString(VeloPlaybackService.EXTRA_SKIPPED_CATEGORY).orEmpty()
+                val startSec = args.getDouble(VeloPlaybackService.EXTRA_SKIPPED_START_SEC, 0.0)
+                val endSec = args.getDouble(VeloPlaybackService.EXTRA_SKIPPED_END_SEC, 0.0)
+                if (uuid.isNotBlank()) {
+                    showSponsorSkippedToast(
+                        SponsorSegment(
+                            uuid = uuid,
+                            startSec = startSec,
+                            endSec = endSec,
+                            category = category,
+                        ),
+                    )
+                }
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
+
+    init {
+        VeloPlaybackService.sponsorSkipListener = { segment ->
+            scope.launch { showSponsorSkippedToast(segment) }
+        }
+        connectToService()
+        startPositionTicker()
+    }
+
+    private fun connectToService() {
+        val sessionToken = SessionToken(
+            appContext,
+            ComponentName(appContext, VeloPlaybackService::class.java),
+        )
+        val future = MediaController.Builder(appContext, sessionToken)
+            .setListener(controllerListener)
+            .buildAsync()
+        controllerFuture = future
+
+        future.addListener(
+            {
+                runCatching { future.get() }
+                    .onSuccess { controller ->
+                        val previousFallback = fallbackPlayer
+                        val resumePosition = previousFallback?.currentPosition ?: 0L
+                        val wasPlaying = previousFallback?.playWhenReady == true
+                        val currentMedia = previousFallback?.currentMediaItem
+
+                        mediaController = controller
+                        controller.addListener(playerListener)
+                        _playerFlow.value = controller
+
+                        if (currentMedia != null && controller.mediaItemCount == 0) {
+                            controller.setMediaItem(currentMedia, resumePosition)
+                            controller.prepare()
+                            controller.playWhenReady = wasPlaying
+                        }
+
+                        previousFallback?.removeListener(playerListener)
+                        previousFallback?.release()
+                        fallbackPlayer = null
+
+                        // Re-sync current modes with the connected service
+                        val state = _uiState.value
+                        VeloPlaybackService.activeInstance?.setSponsorSegments(state.sponsorSegments)
+                        VeloPlaybackService.activeInstance?.setAbLoop(state.abStartMs, state.abEndMs)
+                        sendAudioModeCommand(state.isAudioMode)
+
+                        controller.setPlaybackSpeed(state.playbackSpeed)
+                        controller.repeatMode = if (state.isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+
+                        _uiState.update {
+                            it.copy(
+                                isPlaying = controller.isPlaying,
+                                isBuffering = controller.playbackState == Player.STATE_BUFFERING,
+                                durationMs = controller.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET }
+                                    ?: it.durationMs,
+                            )
+                        }
+                    }
+                    .onFailure {
+                        ensureFallbackPlayer()
+                    }
+            },
+            ContextCompat.getMainExecutor(appContext),
+        )
+    }
+
+    private fun ensurePlayer(): Player {
+        return mediaController ?: ensureFallbackPlayer()
+    }
+
+    private fun ensureFallbackPlayer(): ExoPlayer {
+        fallbackPlayer?.let { return it }
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        return ExoPlayer.Builder(appContext)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .apply {
+                addListener(playerListener)
+                fallbackPlayer = this
+                _playerFlow.value = this
+            }
+    }
+
+    fun playVideo(detail: VideoDetail, segments: List<SponsorSegment> = emptyList()) {
+        currentDetail = detail
+        localSkippedIds.clear()
+        localBypassedIds.clear()
+        skipToastJob?.cancel()
+
+        val sortedSegments = segments.sortedBy { it.startSec }
+        val initialQuality = detail.qualities.firstOrNull()?.label ?: "Auto"
+        val streamUrl = if (_uiState.value.isAudioMode && !detail.audioUrl.isNullOrBlank()) {
+            detail.audioUrl
+        } else {
+            (detail.streamUrl ?: "").ifBlank { detail.qualities.firstOrNull()?.url.orEmpty() }
+        }
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(detail.video.title)
+            .setArtist(detail.video.channelName)
+            .setArtworkUri(detail.video.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(detail.video.videoId)
+            .setUri(streamUrl)
+            .setMediaMetadata(metadata)
+            .build()
+
+        val player = ensurePlayer()
+        player.setMediaItem(mediaItem)
+        player.prepare()
+        player.playWhenReady = true
+
+        VeloPlaybackService.activeInstance?.setSponsorSegments(sortedSegments)
+        VeloPlaybackService.activeInstance?.clearAbLoop()
+        sendAudioModeCommand(_uiState.value.isAudioMode)
+
+        _positionMs.value = 0L
+        _uiState.update {
+            it.copy(
+                activeVideo = detail.video,
+                isPlaying = true,
+                isBuffering = true,
+                durationMs = detail.video.durationSec * 1000L,
+                sponsorSegments = sortedSegments,
+                lastSkippedSegment = null,
+                abStartMs = null,
+                abEndMs = null,
+                chapters = detail.chapters,
+                qualities = detail.qualities,
+                selectedQualityLabel = initialQuality,
+            )
+        }
+    }
+
+    fun playOfflineMedia(item: app.velotube.player.core.model.OfflineDownloadItem) {
+        currentDetail = null
+        localSkippedIds.clear()
+        localBypassedIds.clear()
+        skipToastJob?.cancel()
+
+        val uri = Uri.parse(item.contentUri)
+        val isAudio = item.format.contains("MP3", ignoreCase = true) ||
+            item.format.contains("M4A", ignoreCase = true) ||
+            item.format.contains("AUDIO", ignoreCase = true)
+
+        val videoItem = VideoItem(
+            videoId = item.videoId,
+            title = item.title,
+            channelName = "${item.channelName} • Offline (${item.format})",
+            thumbnail = item.thumbnail,
+        )
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(item.title)
+            .setArtist(item.channelName)
+            .setArtworkUri(item.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(item.id)
+            .setUri(uri)
+            .setMediaMetadata(metadata)
+            .build()
+
+        val player = ensurePlayer()
+        player.setMediaItem(mediaItem)
+        player.prepare()
+        player.playWhenReady = true
+
+        VeloPlaybackService.activeInstance?.setSponsorSegments(emptyList())
+        VeloPlaybackService.activeInstance?.clearAbLoop()
+        sendAudioModeCommand(isAudio)
+
+        _positionMs.value = 0L
+        _uiState.update {
+            it.copy(
+                activeVideo = videoItem,
+                isPlaying = true,
+                isBuffering = true,
+                isAudioMode = isAudio,
+                durationMs = 0L,
+                sponsorSegments = emptyList(),
+                lastSkippedSegment = null,
+                abStartMs = null,
+                abEndMs = null,
+                chapters = emptyList(),
+                qualities = emptyList(),
+                selectedQualityLabel = "Offline (${item.format})",
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        val player = activePlayer ?: return
+        if (player.isPlaying) {
+            player.pause()
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0L)
+            }
+            player.play()
+        }
+    }
+
+    fun seekTo(ms: Long) {
+        val player = activePlayer ?: return
+        val maxDuration = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: _uiState.value.durationMs
+        val clamped = if (maxDuration > 0L) ms.coerceIn(0L, maxDuration) else ms.coerceAtLeast(0L)
+        player.seekTo(clamped)
+        _positionMs.value = clamped
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val player = activePlayer ?: return
+        seekTo(player.currentPosition + deltaMs)
+    }
+
+    fun setSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.25f, 3.0f)
+        activePlayer?.setPlaybackSpeed(clamped)
+        _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun toggleLoop() {
+        val next = !_uiState.value.isLooping
+        activePlayer?.repeatMode = if (next) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        _uiState.update { it.copy(isLooping = next) }
+    }
+
+    fun toggleAudioMode() {
+        val next = !_uiState.value.isAudioMode
+        sendAudioModeCommand(next)
+        _uiState.update { it.copy(isAudioMode = next) }
+    }
+
+    fun toggleFullscreen() {
+        _uiState.update { it.copy(isFullscreen = !it.isFullscreen) }
+    }
+
+    fun exitFullscreen() {
+        _uiState.update { it.copy(isFullscreen = false) }
+    }
+
+    fun toggleZoomToFill() {
+        _uiState.update { it.copy(zoomToFill = !it.zoomToFill) }
+    }
+
+    fun toggleLock() {
+        _uiState.update { it.copy(isLocked = !it.isLocked) }
+    }
+
+    fun setAbPointA() {
+        val current = activePlayer?.currentPosition ?: _positionMs.value
+        val existingB = _uiState.value.abEndMs
+        val newB = if (existingB != null && existingB <= current) null else existingB
+        _uiState.update { it.copy(abStartMs = current, abEndMs = newB) }
+        pushAbLoop(current, newB)
+    }
+
+    fun setAbPointB() {
+        val current = activePlayer?.currentPosition ?: _positionMs.value
+        val startA = _uiState.value.abStartMs ?: 0L
+        if (current <= startA) return
+        _uiState.update { it.copy(abStartMs = startA, abEndMs = current) }
+        pushAbLoop(startA, current)
+    }
+
+    fun clearAbLoop() {
+        _uiState.update { it.copy(abStartMs = null, abEndMs = null) }
+        val controller = mediaController
+        if (controller != null) {
+            controller.sendCustomCommand(
+                SessionCommand(VeloPlaybackService.CMD_CLEAR_AB_LOOP, Bundle.EMPTY),
+                Bundle.EMPTY,
+            )
+        } else {
+            VeloPlaybackService.activeInstance?.clearAbLoop()
+        }
+    }
+
+    fun undoLastSkip() {
+        val segment = _uiState.value.lastSkippedSegment ?: return
+        skipToastJob?.cancel()
+        _uiState.update { it.copy(lastSkippedSegment = null) }
+
+        val targetMs = (segment.startSec * 1000.0).toLong().coerceAtLeast(0L)
+        localBypassedIds.add(segment.uuid)
+        localSkippedIds.remove(segment.uuid)
+
+        val controller = mediaController
+        if (controller != null) {
+            val args = Bundle().apply {
+                putString(VeloPlaybackService.EXTRA_SKIPPED_UUID, segment.uuid)
+                putString(VeloPlaybackService.EXTRA_SKIPPED_CATEGORY, segment.category)
+                putDouble(VeloPlaybackService.EXTRA_SKIPPED_START_SEC, segment.startSec)
+                putDouble(VeloPlaybackService.EXTRA_SKIPPED_END_SEC, segment.endSec)
+            }
+            controller.sendCustomCommand(
+                SessionCommand(VeloPlaybackService.CMD_BYPASS_SEGMENT, args),
+                args,
+            )
+        } else {
+            VeloPlaybackService.activeInstance?.undoSkip(segment) ?: activePlayer?.seekTo(targetMs)
+        }
+        _positionMs.value = targetMs
+    }
+
+    fun selectQuality(option: VideoQualityOption) {
+        val player = activePlayer ?: return
+        val detail = currentDetail ?: return
+        val resumePos = player.currentPosition
+        val wasPlaying = player.playWhenReady
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(detail.video.title)
+            .setArtist(detail.video.channelName)
+            .setArtworkUri(detail.video.thumbnail.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(detail.video.videoId)
+            .setUri(option.url)
+            .setMediaMetadata(metadata)
+            .build()
+
+        player.setMediaItem(mediaItem, resumePos)
+        player.prepare()
+        player.playWhenReady = wasPlaying
+
+        _uiState.update { it.copy(selectedQualityLabel = option.label) }
+    }
+
+    fun release() {
+        positionTickerJob?.cancel()
+        skipToastJob?.cancel()
+        VeloPlaybackService.sponsorSkipListener = null
+
+        mediaController?.removeListener(playerListener)
+        mediaController = null
+
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+
+        fallbackPlayer?.removeListener(playerListener)
+        fallbackPlayer?.release()
+        fallbackPlayer = null
+
+        _playerFlow.value = null
+        scope.cancel()
+    }
+
+    private fun sendAudioModeCommand(enabled: Boolean) {
+        val controller = mediaController
+        if (controller != null) {
+            val args = Bundle().apply {
+                putBoolean(VeloPlaybackService.EXTRA_AUDIO_MODE, enabled)
+            }
+            controller.sendCustomCommand(
+                SessionCommand(VeloPlaybackService.CMD_SET_AUDIO_MODE, args),
+                args,
+            )
+        } else {
+            fallbackPlayer?.let { exo ->
+                exo.trackSelectionParameters = exo.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, enabled)
+                    .build()
+            }
+            VeloPlaybackService.activeInstance?.setAudioOnlyMode(enabled)
+        }
+    }
+
+    private fun pushAbLoop(startMs: Long?, endMs: Long?) {
+        val controller = mediaController
+        if (controller != null) {
+            val args = Bundle().apply {
+                if (startMs != null) putLong(VeloPlaybackService.EXTRA_AB_START_MS, startMs)
+                if (endMs != null) putLong(VeloPlaybackService.EXTRA_AB_END_MS, endMs)
+            }
+            controller.sendCustomCommand(
+                SessionCommand(VeloPlaybackService.CMD_SET_AB_LOOP, args),
+                args,
+            )
+        } else {
+            VeloPlaybackService.activeInstance?.setAbLoop(startMs, endMs)
+        }
+    }
+
+    private fun showSponsorSkippedToast(segment: SponsorSegment) {
+        _uiState.update { it.copy(lastSkippedSegment = segment) }
+        skipToastJob?.cancel()
+        skipToastJob = scope.launch {
+            delay(SKIP_TOAST_DURATION_MS)
+            _uiState.update { current ->
+                if (current.lastSkippedSegment?.uuid == segment.uuid) {
+                    current.copy(lastSkippedSegment = null)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    private fun startPositionTicker() {
+        positionTickerJob?.cancel()
+        positionTickerJob = scope.launch {
+            while (isActive) {
+                val player = activePlayer
+                if (player != null) {
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    if (_positionMs.value != pos) {
+                        _positionMs.value = pos
+                    }
+
+                    // Keep fallback ExoPlayer enforcing A-B loop & SponsorBlock when service isn't connected yet.
+                    if (mediaController == null && fallbackPlayer != null && player.isPlaying) {
+                        enforceLocalFallbackBounds(player, pos)
+                    }
+                }
+                delay(VeloPlaybackService.TICK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun enforceLocalFallbackBounds(player: Player, currentMs: Long) {
+        val state = _uiState.value
+        val start = state.abStartMs
+        val end = state.abEndMs
+        if (start != null && end != null && end > start && currentMs >= end) {
+            player.seekTo(start)
+            _positionMs.value = start
+            return
+        }
+
+        val currentSec = currentMs / 1000.0
+        for (segment in state.sponsorSegments) {
+            if (segment.uuid in localSkippedIds || segment.uuid in localBypassedIds) continue
+            val threshold = (segment.endSec - VeloPlaybackService.SPONSOR_END_BUFFER_SEC)
+                .coerceAtLeast(segment.startSec)
+            if (currentSec >= segment.startSec && currentSec < threshold) {
+                localSkippedIds.add(segment.uuid)
+                val targetMs = (segment.endSec * 1000.0).toLong().coerceAtLeast(0L)
+                player.seekTo(targetMs)
+                _positionMs.value = targetMs
+                showSponsorSkippedToast(segment)
+                break
+            }
+        }
+    }
+
+    companion object {
+        private const val SKIP_TOAST_DURATION_MS = 4500L
+    }
+}

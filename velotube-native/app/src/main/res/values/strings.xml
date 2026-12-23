@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VeloTube</string>
+    <string name="playback_notification_channel_name">VeloTube Playback</string>
+    <string name="playback_notification_channel_description">Background media playback controls</string>
+</resources>
