@@ -131,6 +131,7 @@ fun WatchSheetContainer(
     onBlockChannel: (VideoItem) -> Unit,
     onChannelClick: (String) -> Unit = {},
     onDownloadOption: (url: String, formatLabel: String, ext: String, mimeType: String) -> Unit = { _, _, _, _ -> },
+    onQuickDownload: (preferAudio: Boolean) -> Unit = {},
     onPostComment: (String) -> Unit = {},
     onReplyComment: (parentId: String, text: String) -> Unit = { _, _ -> },
     playerSlot: @Composable (isMini: Boolean) -> Unit,
@@ -322,6 +323,7 @@ fun WatchSheetContainer(
                     onBlockChannel = onBlockChannel,
                     onChannelClick = { onChannelClick(uiState.video.channelId) },
                     onDownloadOption = onDownloadOption,
+                    onQuickDownload = onQuickDownload,
                     onPostComment = onPostComment,
                     onReplyComment = onReplyComment,
                     modifier = Modifier
@@ -353,6 +355,7 @@ fun WatchDetailsPanel(
     onBlockChannel: (VideoItem) -> Unit,
     onChannelClick: () -> Unit,
     onDownloadOption: (url: String, formatLabel: String, ext: String, mimeType: String) -> Unit = { _, _, _, _ -> },
+    onQuickDownload: (preferAudio: Boolean) -> Unit = {},
     onPostComment: (String) -> Unit = {},
     onReplyComment: (parentId: String, text: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
@@ -692,23 +695,36 @@ fun WatchDetailsPanel(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                val audioUrl = detail?.audioUrl?.takeIf { it.startsWith("http") }
-                if (audioUrl != null) {
-                    DownloadOptionRow(
-                        icon = Icons.Rounded.MusicNote,
-                        title = "Audio M4A (Kualitas Terbaik)",
-                        subtitle = "Hemat kuota • bisa diputar offline di Mode Audio",
-                        onClick = {
-                            onDownloadOption(audioUrl, "Audio M4A", "m4a", "audio/mp4")
-                            showDownloadSheet = false
-                        },
-                    )
-                }
+                DownloadOptionRow(
+                    icon = Icons.Rounded.Movie,
+                    title = "Unduh Video (MP4)",
+                    subtitle = "Otomatis pilih kualitas terbaik • simpan ke Download/VeloTube",
+                    onClick = {
+                        onQuickDownload(false)
+                        showDownloadSheet = false
+                    },
+                )
+
+                DownloadOptionRow(
+                    icon = Icons.Rounded.MusicNote,
+                    title = "Unduh Audio (M4A/MP3)",
+                    subtitle = "Hemat kuota • bisa diputar offline di Mode Audio",
+                    onClick = {
+                        onQuickDownload(true)
+                        showDownloadSheet = false
+                    },
+                )
 
                 val videoQualities = detail?.qualities
                     ?.filter { it.url.startsWith("http") && !it.isVideoOnly }
                     .orEmpty()
                 if (videoQualities.isNotEmpty()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = "Pilihan Kualitas Spesifik",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     videoQualities.forEach { q ->
                         DownloadOptionRow(
                             icon = Icons.Rounded.Movie,
@@ -720,28 +736,6 @@ fun WatchDetailsPanel(
                             },
                         )
                     }
-                } else {
-                    val fallbackStream = detail?.streamUrl?.takeIf { it.startsWith("http") }
-                    if (fallbackStream != null) {
-                        DownloadOptionRow(
-                            icon = Icons.Rounded.Movie,
-                            title = "Video MP4 (Otomatis)",
-                            subtitle = "Simpan ke folder Download/VeloTube",
-                            onClick = {
-                                onDownloadOption(fallbackStream, "MP4", "mp4", "video/mp4")
-                                showDownloadSheet = false
-                            },
-                        )
-                    }
-                }
-
-                if (audioUrl == null && videoQualities.isEmpty() && detail?.streamUrl.isNullOrBlank()) {
-                    Text(
-                        text = "Stream unduhan sedang dimuat atau belum tersedia untuk video ini.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 12.dp),
-                    )
                 }
             }
         }

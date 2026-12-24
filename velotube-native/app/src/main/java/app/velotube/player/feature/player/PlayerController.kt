@@ -110,9 +110,19 @@ class PlayerController(
     @Volatile
     private var fallbackUserAgent: String = YouTubeRepository.IOS_USER_AGENT
 
-    // Local SponsorBlock tracking when using fallback direct ExoPlayer
+    // Local SponsorBlock tracking when using fallback direct ExoPlayer or Web-Native player
     private val localSkippedIds = mutableSetOf<String>()
     private val localBypassedIds = mutableSetOf<String>()
+
+    /** Callback wired by Web-Native player stage to send JS commands (togglePlay, play, pause, seekTo, setRate). */
+    @Volatile
+    var webCommandHandler: ((cmd: String, arg: Double) -> Unit)? = null
+
+    /** Callback triggered when Web-Native video ends (for Auto-Next queue). */
+    @Volatile
+    var onVideoEndedListener: (() -> Unit)? = null
+
+    private var lastWebIsPlaying: Boolean? = null
 
     val activePlayer: Player?
         get() = mediaController ?: fallbackPlayer
@@ -195,6 +205,12 @@ class PlayerController(
     init {
         VeloPlaybackService.sponsorSkipListener = { segment ->
             scope.launch { showSponsorSkippedToast(segment) }
+        }
+        WebBackgroundService.onTogglePlayPause = {
+            scope.launch { togglePlayPause() }
+        }
+        WebBackgroundService.onStopPlayback = {
+            scope.launch { stopPlayback() }
         }
         connectToService()
         startPositionTicker()
@@ -328,6 +344,8 @@ class PlayerController(
 
     fun playVideo(detail: VideoDetail, segments: List<SponsorSegment> = emptyList()) {
         cancelBufferingWatchdog()
+        WebBackgroundService.stop(appContext)
+        lastWebIsPlaying = null
         currentDetail = detail
         isPlayingOffline = false
         localSkippedIds.clear()
@@ -377,6 +395,141 @@ class PlayerController(
         }
     }
 
+    /**
+     * Starts Web-Native YouTube IFrame playback immediately without waiting for native stream extraction.
+     * Also launches [WebBackgroundService] so audio continues playing when backgrounded or screen-off.
+     */
+    fun startWebNativePlayback(video: VideoItem, segments: List<SponsorSegment> = emptyList()) {
+        cancelBufferingWatchdog()
+        stopAndClearPlayer(mediaController)
+        stopAndClearPlayer(fallbackPlayer)
+        isPlayingOffline = false
+        currentDetail = null
+        candidates = emptyList()
+        currentCandidateIndex = 0
+        localSkippedIds.clear()
+        localBypassedIds.clear()
+        skipToastJob?.cancel()
+        lastWebIsPlaying = true
+
+        val sortedSegments = segments.sortedBy { it.startSec }
+        _positionMs.value = 0L
+        _uiState.update {
+            it.copy(
+                activeVideo = video,
+                isPlaying = true,
+                isBuffering = true,
+                durationMs = video.durationSec * 1000L,
+                sponsorSegments = sortedSegments,
+                lastSkippedSegment = null,
+                abStartMs = null,
+                abEndMs = null,
+                chapters = emptyList(),
+                qualities = emptyList(),
+                selectedQualityLabel = "Auto",
+                playbackError = null,
+                useWebFallback = true,
+                activeVideoIdForWeb = video.videoId,
+            )
+        }
+        WebBackgroundService.startOrUpdate(
+            context = appContext,
+            title = video.title,
+            author = video.channelName,
+            isPlaying = true,
+        )
+    }
+
+    /**
+     * Silently stores [detail] and builds native stream [candidates] WITHOUT interrupting active
+     * Web-Native playback, so switching to Native or quality picker works anytime.
+     */
+    fun attachDetailForWebPlayback(detail: VideoDetail) {
+        currentDetail = detail
+        candidates = buildStreamCandidates(detail, _uiState.value.isAudioMode)
+        currentCandidateIndex = 0
+        _uiState.update {
+            it.copy(
+                chapters = detail.chapters.ifEmpty { it.chapters },
+                qualities = detail.qualities.ifEmpty { it.qualities },
+                durationMs = if (it.durationMs <= 0L) detail.video.durationSec * 1000L else it.durationMs,
+            )
+        }
+    }
+
+    /**
+     * Receives playback state updates from the Web-Native YouTube IFrame JS bridge.
+     * Syncs notification state, enforces SponsorBlock auto-skip, and enforces A-B loop bounds.
+     */
+    fun onWebPlayerStateChanged(isPlaying: Boolean, currentTimeMs: Long, durationMs: Long) {
+        val state = _uiState.value
+        if (!state.useWebFallback) return
+
+        val safePosMs = currentTimeMs.coerceAtLeast(0L)
+        _positionMs.value = safePosMs
+        _uiState.update {
+            it.copy(
+                isPlaying = isPlaying,
+                isBuffering = false,
+                durationMs = durationMs.coerceAtLeast(it.durationMs),
+                playbackError = null,
+            )
+        }
+
+        val active = _uiState.value.activeVideo
+        if (active != null && lastWebIsPlaying != isPlaying) {
+            lastWebIsPlaying = isPlaying
+            WebBackgroundService.startOrUpdate(
+                context = appContext,
+                title = active.title,
+                author = active.channelName,
+                isPlaying = isPlaying,
+            )
+        }
+
+        // A-B Loop enforcement
+        val abStart = state.abStartMs
+        val abEnd = state.abEndMs
+        if (abStart != null && abEnd != null && abEnd > abStart && safePosMs >= abEnd) {
+            webCommandHandler?.invoke("seekTo", abStart / 1000.0)
+            _positionMs.value = abStart
+            return
+        }
+
+        // SponsorBlock auto-skip enforcement
+        if (!isPlaying) return
+        val currentSec = safePosMs / 1000.0
+        for (segment in state.sponsorSegments) {
+            if (segment.uuid in localSkippedIds || segment.uuid in localBypassedIds) continue
+            val threshold = (segment.endSec - VeloPlaybackService.SPONSOR_END_BUFFER_SEC)
+                .coerceAtLeast(segment.startSec)
+            if (currentSec >= segment.startSec && currentSec < threshold) {
+                localSkippedIds.add(segment.uuid)
+                webCommandHandler?.invoke("seekTo", segment.endSec)
+                _positionMs.value = (segment.endSec * 1000.0).toLong().coerceAtLeast(0L)
+                showSponsorSkippedToast(segment)
+                break
+            }
+        }
+    }
+
+    /** Triggered by the Web-Native YouTube IFrame JS bridge when the video finishes playing. */
+    fun onWebVideoEnded() {
+        if (!_uiState.value.useWebFallback) return
+        _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
+        val active = _uiState.value.activeVideo
+        if (active != null && lastWebIsPlaying != false) {
+            lastWebIsPlaying = false
+            WebBackgroundService.startOrUpdate(
+                context = appContext,
+                title = active.title,
+                author = active.channelName,
+                isPlaying = false,
+            )
+        }
+        onVideoEndedListener?.invoke()
+    }
+
     fun updateSponsorSegments(segments: List<SponsorSegment>) {
         val sorted = segments.sortedBy { it.startSec }
         VeloPlaybackService.activeInstance?.setSponsorSegments(sorted)
@@ -387,6 +540,9 @@ class PlayerController(
         cancelBufferingWatchdog()
         stopAndClearPlayer(mediaController)
         stopAndClearPlayer(fallbackPlayer)
+        localSkippedIds.clear()
+        localBypassedIds.clear()
+        lastWebIsPlaying = null
         _uiState.update {
             it.copy(
                 activeVideo = video,
@@ -410,6 +566,10 @@ class PlayerController(
         currentCandidateIndex = 0
         isPlayingOffline = false
         currentDetail = null
+        lastWebIsPlaying = null
+        localSkippedIds.clear()
+        localBypassedIds.clear()
+        WebBackgroundService.stop(appContext)
         stopAndClearPlayer(mediaController)
         stopAndClearPlayer(fallbackPlayer)
         _uiState.update {
@@ -670,6 +830,10 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
+        if (_uiState.value.useWebFallback) {
+            webCommandHandler?.invoke("togglePlay", 0.0)
+            return
+        }
         val player = activePlayer ?: return
         if (player.isPlaying) {
             player.pause()
@@ -681,7 +845,34 @@ class PlayerController(
         }
     }
 
+    fun play() {
+        if (_uiState.value.useWebFallback) {
+            webCommandHandler?.invoke("play", 0.0)
+            return
+        }
+        val player = activePlayer ?: return
+        if (player.playbackState == Player.STATE_ENDED) {
+            player.seekTo(0L)
+        }
+        player.play()
+    }
+
+    fun pause() {
+        if (_uiState.value.useWebFallback) {
+            webCommandHandler?.invoke("pause", 0.0)
+            return
+        }
+        activePlayer?.pause()
+    }
+
     fun seekTo(ms: Long) {
+        if (_uiState.value.useWebFallback) {
+            val maxDuration = _uiState.value.durationMs
+            val clamped = if (maxDuration > 0L) ms.coerceIn(0L, maxDuration) else ms.coerceAtLeast(0L)
+            webCommandHandler?.invoke("seekTo", clamped / 1000.0)
+            _positionMs.value = clamped
+            return
+        }
         val player = activePlayer ?: return
         val maxDuration = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: _uiState.value.durationMs
         val clamped = if (maxDuration > 0L) ms.coerceIn(0L, maxDuration) else ms.coerceAtLeast(0L)
@@ -690,14 +881,26 @@ class PlayerController(
     }
 
     fun seekBy(deltaMs: Long) {
+        if (_uiState.value.useWebFallback) {
+            seekTo(_positionMs.value + deltaMs)
+            return
+        }
         val player = activePlayer ?: return
         seekTo(player.currentPosition + deltaMs)
     }
 
     fun setSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.25f, 3.0f)
-        activePlayer?.setPlaybackSpeed(clamped)
+        if (_uiState.value.useWebFallback) {
+            webCommandHandler?.invoke("setRate", clamped.toDouble())
+        } else {
+            activePlayer?.setPlaybackSpeed(clamped)
+        }
         _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        setSpeed(speed)
     }
 
     fun toggleLoop() {
@@ -766,6 +969,12 @@ class PlayerController(
         localBypassedIds.add(segment.uuid)
         localSkippedIds.remove(segment.uuid)
 
+        if (_uiState.value.useWebFallback) {
+            webCommandHandler?.invoke("seekTo", segment.startSec)
+            _positionMs.value = targetMs
+            return
+        }
+
         val controller = mediaController
         if (controller != null) {
             val args = Bundle().apply {
@@ -830,6 +1039,12 @@ class PlayerController(
         positionTickerJob?.cancel()
         skipToastJob?.cancel()
         VeloPlaybackService.sponsorSkipListener = null
+        WebBackgroundService.onTogglePlayPause = null
+        WebBackgroundService.onStopPlayback = null
+        webCommandHandler = null
+        onVideoEndedListener = null
+        lastWebIsPlaying = null
+        WebBackgroundService.stop(appContext)
 
         mediaController?.removeListener(playerListener)
         mediaController = null

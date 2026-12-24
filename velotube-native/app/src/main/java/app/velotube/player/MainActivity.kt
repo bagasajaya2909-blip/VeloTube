@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val playback = appContainer.playerController.uiState.value
-        if (playback.activeVideo != null && playback.isPlaying) {
+        if (playback.activeVideo != null && playback.isPlaying && !playback.isAudioMode) {
             enterPipIfPossible()
         }
     }

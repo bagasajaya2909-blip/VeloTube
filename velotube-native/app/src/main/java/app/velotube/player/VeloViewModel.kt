@@ -26,6 +26,7 @@ import app.velotube.player.core.model.DislikeStats
 import app.velotube.player.core.model.GoogleAccountState
 import app.velotube.player.core.model.HomeCategory
 import app.velotube.player.core.model.OfflineDownloadItem
+import app.velotube.player.core.model.StreamCandidate
 import app.velotube.player.core.model.SyncedYouTubePlaylist
 import app.velotube.player.core.model.ThemeMode
 import app.velotube.player.core.model.UserVideoRating
@@ -636,6 +637,8 @@ class VeloViewModel(
             isAudioMode = playerController.uiState.value.isAudioMode,
             watchedProgressMap = watchedProgressMap,
         )
+        // Start Web-Native playback immediately (0s wait, no stuck spinner)
+        playerController.startWebNativePlayback(video)
 
         watchLoadJob = viewModelScope.launch {
             val targetVideoId = video.videoId
@@ -650,60 +653,47 @@ class VeloViewModel(
             val dislikesDeferred = async { rydClient.getDislikes(targetVideoId) }
             val commentsDeferred = async { repository.getComments(targetVideoId) }
 
-            val detail = runCatching {
-                withTimeoutOrNull(18_000L) {
-                    detailDeferred.await()
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-            }.getOrNull()
-
-            if (detail == null && detailDeferred.isActive) {
-                detailDeferred.cancel()
-            }
-
-            // Stale videoId guard: ignore late extraction results after switching videos
-            if (_watchState.value?.video?.videoId != targetVideoId) return@launch
-
-            val effectiveVideo = detail?.video ?: video
-            _watchState.update { state ->
-                if (state?.video?.videoId != targetVideoId) return@update state
-                state.copy(
-                    video = effectiveVideo,
-                    detail = detail,
-                    relatedVideos = detail?.related.orEmpty(),
-                    chapters = detail?.chapters.orEmpty(),
-                    durationSec = effectiveVideo.durationSec.toLong().coerceAtLeast(state.durationSec),
-                    isSubscribed = effectiveVideo.channelId in subscribedChannelIds,
-                )
-            }
-
-            // Start playback immediately — never block waiting for comments/RYD/SponsorBlock!
-            val hasPlayableStream = detail != null && (
-                !detail.streamUrl.isNullOrBlank() ||
-                    !detail.hlsUrl.isNullOrBlank() ||
-                    !detail.audioUrl.isNullOrBlank() ||
-                    detail.fallbackStreamUrls.isNotEmpty() ||
-                    detail.qualities.isNotEmpty() ||
-                    detail.streamCandidates.isNotEmpty()
-                )
-            if (hasPlayableStream && detail != null) {
-                playerController.playVideo(detail, emptyList())
-            } else {
-                playerController.triggerWebFallback(
-                    video = effectiveVideo,
-                    message = "Memutar menggunakan pemutar YouTube.",
-                )
-            }
-
-            saveWatchHistoryIfAllowed(effectiveVideo)
-
             // Apply SponsorBlock segments dynamically once ready
             launch {
                 val segments = runCatching { segmentsDeferred.await() }.getOrDefault(emptyList())
-                if (_watchState.value?.video?.videoId == video.videoId && segments.isNotEmpty()) {
+                if (_watchState.value?.video?.videoId == targetVideoId && segments.isNotEmpty()) {
                     playerController.updateSponsorSegments(segments)
                 }
+            }
+
+            // Populate detail, related videos, chapters & native fallback candidates without interrupting playback
+            launch {
+                val detail = runCatching {
+                    withTimeoutOrNull(18_000L) {
+                        detailDeferred.await()
+                    }
+                }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                }.getOrNull()
+
+                if (detail == null && detailDeferred.isActive) {
+                    detailDeferred.cancel()
+                }
+
+                // Stale videoId guard: ignore late extraction results after switching videos
+                if (_watchState.value?.video?.videoId != targetVideoId) return@launch
+
+                val effectiveVideo = detail?.video ?: video
+                _watchState.update { state ->
+                    if (state?.video?.videoId != targetVideoId) return@update state
+                    state.copy(
+                        video = effectiveVideo,
+                        detail = detail,
+                        relatedVideos = detail?.related.orEmpty(),
+                        chapters = detail?.chapters.orEmpty(),
+                        durationSec = effectiveVideo.durationSec.toLong().coerceAtLeast(state.durationSec),
+                        isSubscribed = effectiveVideo.channelId in subscribedChannelIds,
+                    )
+                }
+                if (detail != null) {
+                    playerController.attachDetailForWebPlayback(detail)
+                }
+                saveWatchHistoryIfAllowed(effectiveVideo)
             }
 
             // Load dislikes & comments asynchronously in parallel
@@ -1127,6 +1117,88 @@ class VeloViewModel(
     // endregion
 
     // region Downloader & Offline Media3 Playback
+    fun quickDownloadCurrentVideo(preferAudio: Boolean) {
+        val video = _watchState.value?.video ?: playerController.uiState.value.activeVideo ?: return
+        emitMessage("Menyiapkan tautan unduhan...")
+        viewModelScope.launch {
+            val detail = _watchState.value?.detail?.takeIf { it.video.videoId == video.videoId }
+            val existingCandidate: StreamCandidate? = if (detail != null) {
+                if (preferAudio) {
+                    val directAudio = detail.audioUrl?.takeIf { it.startsWith("http") }
+                    if (directAudio != null) {
+                        StreamCandidate(
+                            url = directAudio,
+                            userAgent = detail.streamUserAgent.orEmpty(),
+                            audioUrl = directAudio,
+                            label = "Audio M4A",
+                        )
+                    } else {
+                        detail.streamCandidates.firstOrNull {
+                            !it.audioUrl.isNullOrBlank() && it.audioUrl.startsWith("http")
+                        }?.let { c ->
+                            StreamCandidate(
+                                url = c.audioUrl!!,
+                                userAgent = c.userAgent,
+                                audioUrl = c.audioUrl,
+                                label = "Audio M4A",
+                            )
+                        }
+                    }
+                } else {
+                    val progressiveQuality = detail.qualities.firstOrNull {
+                        it.url.startsWith("http") && !it.isVideoOnly
+                    }
+                    if (progressiveQuality != null) {
+                        StreamCandidate(
+                            url = progressiveQuality.url,
+                            userAgent = progressiveQuality.userAgent
+                                ?: detail.streamUserAgent.orEmpty(),
+                            label = progressiveQuality.label,
+                        )
+                    } else {
+                        detail.streamCandidates.firstOrNull {
+                            it.url.startsWith("http") && !it.isHls && !it.isDash
+                        } ?: detail.streamUrl?.takeIf { it.startsWith("http") }?.let { stream ->
+                            StreamCandidate(
+                                url = stream,
+                                userAgent = detail.streamUserAgent.orEmpty(),
+                                label = "HD",
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+
+            val candidate = existingCandidate ?: runCatching {
+                repository.resolveDownloadCandidate(video.videoId, preferAudio)
+            }.getOrNull()
+
+            if (candidate == null || !candidate.url.startsWith("http")) {
+                emitMessage("Gagal menemukan stream unduhan yang valid untuk video ini. Coba lagi sebentar.")
+                return@launch
+            }
+
+            runCatching {
+                downloadRepository.enqueueMediaDownload(
+                    video = video,
+                    url = candidate.url,
+                    formatLabel = if (preferAudio) "Audio M4A" else "MP4 ${candidate.label.ifBlank { "HD" }}",
+                    ext = if (preferAudio) "m4a" else "mp4",
+                    mimeType = if (preferAudio) "audio/mp4" else "video/mp4",
+                    wifiOnly = false,
+                    userAgent = candidate.userAgent,
+                )
+            }.onSuccess { res ->
+                emitMessage("Unduhan selesai: ${res.savedPath}")
+                refreshOfflineDownloads()
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Gagal memulai unduhan")
+            }
+        }
+    }
+
     fun downloadVideoOption(
         video: VideoItem,
         url: String,
@@ -1135,15 +1207,33 @@ class VeloViewModel(
         mimeType: String,
     ) {
         viewModelScope.launch {
+            val detail = _watchState.value?.detail?.takeIf { it.video.videoId == video.videoId }
+            val resolvedUserAgent = detail?.qualities?.firstOrNull { it.url == url }
+                ?.userAgent?.takeIf { it.isNotBlank() }
+                ?: detail?.streamCandidates?.firstOrNull { it.url == url || it.audioUrl == url }
+                    ?.userAgent?.takeIf { it.isNotBlank() }
+                ?: detail?.streamUserAgent?.takeIf { it.isNotBlank() }
             runCatching {
-                downloadRepository.enqueueMediaDownload(
-                    video = video,
-                    url = url,
-                    formatLabel = formatLabel,
-                    ext = ext,
-                    mimeType = mimeType,
-                    wifiOnly = false,
-                )
+                if (!resolvedUserAgent.isNullOrBlank()) {
+                    downloadRepository.enqueueMediaDownload(
+                        video = video,
+                        url = url,
+                        formatLabel = formatLabel,
+                        ext = ext,
+                        mimeType = mimeType,
+                        wifiOnly = false,
+                        userAgent = resolvedUserAgent,
+                    )
+                } else {
+                    downloadRepository.enqueueMediaDownload(
+                        video = video,
+                        url = url,
+                        formatLabel = formatLabel,
+                        ext = ext,
+                        mimeType = mimeType,
+                        wifiOnly = false,
+                    )
+                }
             }.onSuccess { res ->
                 emitMessage("Mengunduh ke ${res.savedPath}")
                 delay(1200L)

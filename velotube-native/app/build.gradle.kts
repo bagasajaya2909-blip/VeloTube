@@ -26,8 +26,8 @@ android {
         applicationId = "app.velotube.player"
         minSdk = 24
         targetSdk = 36
-        versionCode = 10
-        versionName = "2.0.2"
+        versionCode = 12
+        versionName = "2.1.0"
 
         vectorDrawables {
             useSupportLibrary = true

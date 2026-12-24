@@ -49,7 +49,9 @@ class YouTubeRepository(
     private val pipedMirrors: List<String> = DEFAULT_PIPED_MIRRORS,
     private val json: Json = Json { ignoreUnknownKeys = true; isLenient = true },
     private val cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS,
-    private val random: Random = Random.Default
+    private val random: Random = Random.Default,
+    private val invidiousMirrors: List<String> = DEFAULT_INVIDIOUS_MIRRORS,
+    private val streamProbe: (suspend (String, String) -> Boolean)? = null,
 ) {
     private data class CacheEntry<T>(
         val value: T,
@@ -306,23 +308,37 @@ class YouTubeRepository(
             return@withContext enriched
         }
 
-        // 2) SECONDARY: Working Piped mirrors (parallel with 5s timeout per mirror)
-        val pipedResults = coroutineScope {
-            pipedMirrors.map { mirror ->
+        // 2) SECONDARY: Working Piped & Invidious mirrors in parallel (5s timeout per mirror)
+        val mirrorDetail = coroutineScope {
+            val pipedDeferreds = pipedMirrors.map { mirror ->
                 async {
                     withTimeoutOrNull(5_000L) {
                         val url = "${mirror.trimEnd('/')}/streams/$cleanId"
                         val body = executeGet(url, forceRefresh = forceRefresh) ?: return@withTimeoutOrNull null
-                        val parsed = parsePipedStreamDetail(cleanId, body)
-                        if (parsed != null && hasPlayableStream(parsed)) parsed else null
+                        val parsed = parsePipedStreamDetail(cleanId, body) ?: return@withTimeoutOrNull null
+                        val verified = filterVerifiedCandidates(parsed.streamCandidates)
+                        if (verified.isEmpty()) return@withTimeoutOrNull null
+                        applyVerifiedCandidates(parsed, verified)
                     }
                 }
-            }.awaitAll()
+            }
+            val invidiousDeferreds = invidiousMirrors.map { mirror ->
+                async {
+                    withTimeoutOrNull(5_000L) {
+                        val url = "${mirror.trimEnd('/')}/api/v1/videos/$cleanId"
+                        val body = executeGet(url, forceRefresh = forceRefresh) ?: return@withTimeoutOrNull null
+                        val parsed = parseInvidiousVideoDetail(cleanId, body) ?: return@withTimeoutOrNull null
+                        val verified = filterVerifiedCandidates(parsed.streamCandidates)
+                        if (verified.isEmpty()) return@withTimeoutOrNull null
+                        applyVerifiedCandidates(parsed, verified)
+                    }
+                }
+            }
+            (pipedDeferreds + invidiousDeferreds).awaitAll().firstOrNull { it != null }
         }
-        val pipedDetail = pipedResults.firstOrNull { it != null }
-        if (pipedDetail != null) {
-            detailCache[cacheKey] = CacheEntry(pipedDetail, System.currentTimeMillis())
-            return@withContext pipedDetail
+        if (mirrorDetail != null) {
+            detailCache[cacheKey] = CacheEntry(mirrorDetail, System.currentTimeMillis())
+            return@withContext mirrorDetail
         }
 
         // 3) LAST RESORT: oEmbed metadata (player will automatically use WebView fallback!)
@@ -344,6 +360,98 @@ class YouTubeRepository(
         return !detail.streamUrl.isNullOrBlank() ||
             !detail.hlsUrl.isNullOrBlank() ||
             detail.streamCandidates.isNotEmpty()
+    }
+
+    suspend fun resolveDownloadCandidate(
+        videoId: String,
+        preferAudio: Boolean,
+    ): StreamCandidate? = withContext(Dispatchers.IO) {
+        val cleanId = YouTubeUrlParser.extractVideoId(videoId) ?: return@withContext null
+        val detail = getVideoDetail(cleanId, forceRefresh = false)
+        val probeFn: suspend (String, String) -> Boolean = streamProbe
+            ?: { url, ua -> defaultProbeStreamUrl(url, ua) }
+
+        if (detail != null) {
+            if (preferAudio) {
+                val audioCandidates = buildList {
+                    val primaryUa = detail.streamUserAgent?.takeIf { it.isNotBlank() } ?: VISIONOS_USER_AGENT
+                    detail.audioUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                        add(StreamCandidate(url = url, userAgent = primaryUa, label = "Audio M4A"))
+                    }
+                    detail.streamCandidates.forEach { candidate ->
+                        candidate.audioUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                            add(StreamCandidate(url = url, userAgent = candidate.userAgent, label = "Audio M4A"))
+                        }
+                    }
+                }.distinctBy { it.url }
+
+                for (candidate in audioCandidates) {
+                    val ok = withTimeoutOrNull(2_500L) { probeFn(candidate.url, candidate.userAgent) } == true
+                    if (ok) return@withContext candidate
+                }
+            } else {
+                val progressiveCandidates = detail.streamCandidates.filter { candidate ->
+                    !candidate.isHls && !candidate.isDash && candidate.audioUrl == null && candidate.url.isNotBlank()
+                }
+                for (candidate in progressiveCandidates) {
+                    val ok = withTimeoutOrNull(2_500L) { probeFn(candidate.url, candidate.userAgent) } == true
+                    if (ok) return@withContext candidate
+                }
+            }
+        }
+
+        fetchCobaltDownloadCandidate(cleanId, preferAudio)
+    }
+
+    private suspend fun fetchCobaltDownloadCandidate(
+        videoId: String,
+        preferAudio: Boolean,
+    ): StreamCandidate? = coroutineScope {
+        val payload = buildJsonObject {
+            put("url", "https://www.youtube.com/watch?v=$videoId")
+            put("downloadMode", if (preferAudio) "audio" else "auto")
+            put("videoQuality", "720")
+            put("audioFormat", "mp3")
+        }.toString()
+
+        val deferreds = DEFAULT_COBALT_INSTANCES.map { instanceUrl ->
+            async {
+                withTimeoutOrNull(6_000L) {
+                    runCatching {
+                        val request = Request.Builder()
+                            .url(instanceUrl)
+                            .header("Accept", "application/json")
+                            .header("Content-Type", "application/json")
+                            .header("User-Agent", WEB_USER_AGENT)
+                            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                            .build()
+                        httpClient.newCall(request).execute().use { response ->
+                            if (!response.isSuccessful) return@use null
+                            val body = response.body?.string().orEmpty()
+                            val downloadUrl = parseCobaltDownloadUrl(body) ?: return@use null
+                            StreamCandidate(
+                                url = downloadUrl,
+                                userAgent = WEB_USER_AGENT,
+                                label = if (preferAudio) "Audio MP3" else "MP4 720p",
+                            )
+                        }
+                    }.getOrNull()
+                }
+            }
+        }
+        deferreds.awaitAll().firstOrNull { it != null }
+    }
+
+    internal fun parseCobaltDownloadUrl(rawJson: String): String? {
+        return runCatching {
+            val root = json.parseToJsonElement(rawJson).jsonObject
+            val status = root["status"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: return@runCatching null
+            if (status != "tunnel" && status != "redirect" && status != "stream") {
+                return@runCatching null
+            }
+            val url = root["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            url.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        }.getOrNull()
     }
 
     suspend fun getComments(
@@ -389,8 +497,67 @@ class YouTubeRepository(
 
     // region InnerTube Player (Direct Adaptive HLS & Progressive MP4)
     private suspend fun fetchInnerTubeVideoDetail(videoId: String): VideoDetail? = coroutineScope {
+        val visionOsDeferred = async {
+            withTimeoutOrNull(7_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "VISIONOS")
+                        put("clientVersion", "1.02")
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "RealityDevice14,1")
+                        put("osName", "visionOS")
+                        put("osVersion", "2.0")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = VISIONOS_USER_AGENT,
+                    clientNameHeader = "101",
+                    clientVersionHeader = "1.02",
+                )
+            }
+        }
+
+        val tvHtml5Deferred = async {
+            withTimeoutOrNull(7_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "TVHTML5")
+                        put("clientVersion", "7.20260114.12.00")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = TVHTML5_SIMPLY_EMBEDDED_PLAYER_USER_AGENT,
+                    clientNameHeader = "7",
+                    clientVersionHeader = "7.20260114.12.00",
+                )
+            }
+        }
+
+        val vrDeferred = async {
+            withTimeoutOrNull(7_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "ANDROID_VR")
+                        put("clientVersion", "1.65.10")
+                        put("deviceMake", "Oculus")
+                        put("deviceModel", "Quest 3")
+                        put("osName", "Android")
+                        put("osVersion", "12L")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = ANDROID_VR_USER_AGENT,
+                    clientNameHeader = "28",
+                    clientVersionHeader = "1.65.10",
+                )
+            }
+        }
+
         val iosDeferred = async {
-            withTimeoutOrNull(8_000L) {
+            withTimeoutOrNull(7_000L) {
                 queryInnerTubePlayer(
                     videoId = videoId,
                     client = buildJsonObject {
@@ -410,47 +577,8 @@ class YouTubeRepository(
             }
         }
 
-        val vrDeferred = async {
-            withTimeoutOrNull(8_000L) {
-                queryInnerTubePlayer(
-                    videoId = videoId,
-                    client = buildJsonObject {
-                        put("clientName", "ANDROID_VR")
-                        put("clientVersion", "1.60.19")
-                        put("deviceMake", "Oculus")
-                        put("deviceModel", "Quest 3")
-                        put("osName", "Android")
-                        put("osVersion", "12L")
-                        put("hl", "id")
-                        put("gl", "ID")
-                    },
-                    userAgent = ANDROID_VR_USER_AGENT,
-                    clientNameHeader = "28",
-                    clientVersionHeader = "1.60.19",
-                )
-            }
-        }
-
-        val androidDeferred = async {
-            withTimeoutOrNull(8_000L) {
-                queryInnerTubePlayer(
-                    videoId = videoId,
-                    client = buildJsonObject {
-                        put("clientName", "ANDROID")
-                        put("clientVersion", "20.10.38")
-                        put("androidSdkVersion", 35)
-                        put("hl", "id")
-                        put("gl", "ID")
-                    },
-                    userAgent = ANDROID_USER_AGENT,
-                    clientNameHeader = "3",
-                    clientVersionHeader = "20.10.38",
-                )
-            }
-        }
-
         val tvEmbedDeferred = async {
-            withTimeoutOrNull(8_000L) {
+            withTimeoutOrNull(7_000L) {
                 queryInnerTubePlayer(
                     videoId = videoId,
                     client = buildJsonObject {
@@ -467,18 +595,13 @@ class YouTubeRepository(
         }
 
         val results = listOfNotNull(
-            iosDeferred.await(),
+            visionOsDeferred.await(),
+            tvHtml5Deferred.await(),
             vrDeferred.await(),
-            androidDeferred.await(),
+            iosDeferred.await(),
             tvEmbedDeferred.await(),
         )
         val primary = results.firstOrNull() ?: return@coroutineScope null
-
-        val hlsCandidate = results.firstNotNullOfOrNull { detail ->
-            detail.streamCandidates.firstOrNull { it.isHls }
-        }
-        val hlsUrl = hlsCandidate?.url ?: results.firstNotNullOfOrNull { it.hlsUrl }
-        val bestAudio = results.firstNotNullOfOrNull { it.audioUrl }
 
         val mergedQualities = results
             .flatMap { it.qualities }
@@ -486,37 +609,192 @@ class YouTubeRepository(
             .sortedWith(compareBy<VideoQualityOption> { it.isVideoOnly }.thenByDescending { it.height })
 
         val allCandidates = results.flatMap { it.streamCandidates }
-        val mergedCandidates = prioritizeStreamCandidates(allCandidates)
+        val prioritized = prioritizeStreamCandidates(allCandidates)
 
-        val primaryCandidate = mergedCandidates.firstOrNull()
-        val bestProgressive = mergedQualities.firstOrNull { !it.isVideoOnly }?.url
-        val primaryStream = primaryCandidate?.url
-            ?: hlsUrl
-            ?: bestProgressive
-            ?: mergedQualities.firstOrNull()?.url
+        // Pre-flight parallel HTTP Range probe to drop 403 Forbidden URLs before handing to ExoPlayer
+        val verifiedCandidates = filterVerifiedCandidates(prioritized)
+        if (verifiedCandidates.isEmpty()) return@coroutineScope null
 
-        if (primaryStream.isNullOrBlank()) return@coroutineScope null
+        val primaryCandidate = verifiedCandidates.first()
+        val verifiedHlsUrl = verifiedCandidates.firstOrNull { it.isHls }?.url
+        val verifiedAudio = verifiedCandidates.firstNotNullOfOrNull { it.audioUrl }
+            ?: results.firstNotNullOfOrNull { it.audioUrl }
 
-        val fallbacks = buildList {
-            mergedCandidates.forEach { add(it.url) }
-            if (!hlsUrl.isNullOrBlank()) add(hlsUrl)
-            mergedQualities.filter { !it.isVideoOnly }.forEach { add(it.url) }
-            results.forEach { r -> r.fallbackStreamUrls.forEach { add(it) } }
-        }.distinct().filter { it != primaryStream }
-
-        val finalUserAgent = primaryCandidate?.userAgent
-            ?: primary.streamUserAgent
-            ?: ANDROID_VR_USER_AGENT
+        val fallbacks = verifiedCandidates.drop(1).map { it.url }.distinct()
 
         primary.copy(
-            streamUrl = primaryStream,
-            audioUrl = bestAudio,
-            hlsUrl = hlsUrl,
-            streamUserAgent = finalUserAgent,
+            streamUrl = primaryCandidate.url,
+            audioUrl = verifiedAudio,
+            hlsUrl = verifiedHlsUrl,
+            streamUserAgent = primaryCandidate.userAgent,
             fallbackStreamUrls = fallbacks,
             qualities = mergedQualities,
-            streamCandidates = mergedCandidates,
+            streamCandidates = verifiedCandidates,
         )
+    }
+
+    internal suspend fun filterVerifiedCandidates(
+        candidates: List<StreamCandidate>,
+        maxProbes: Int = 6,
+    ): List<StreamCandidate> = coroutineScope {
+        val toProbe = candidates.filter { it.url.isNotBlank() }.distinctBy { it.url }.take(maxProbes)
+        if (toProbe.isEmpty()) return@coroutineScope emptyList()
+        val probeFn: suspend (String, String) -> Boolean = streamProbe
+            ?: { url, ua -> defaultProbeStreamUrl(url, ua) }
+
+        toProbe.map { candidate ->
+            async {
+                val mainOk = withTimeoutOrNull(2_500L) { probeFn(candidate.url, candidate.userAgent) } == true
+                if (!mainOk) return@async null
+                val audio = candidate.audioUrl?.takeIf { it.isNotBlank() }
+                if (audio != null) {
+                    val audioOk = withTimeoutOrNull(2_500L) { probeFn(audio, candidate.userAgent) } == true
+                    if (!audioOk) return@async null
+                }
+                candidate
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private fun applyVerifiedCandidates(detail: VideoDetail, verified: List<StreamCandidate>): VideoDetail {
+        val primary = verified.first()
+        return detail.copy(
+            streamUrl = primary.url,
+            hlsUrl = verified.firstOrNull { it.isHls }?.url ?: detail.hlsUrl,
+            audioUrl = verified.firstNotNullOfOrNull { it.audioUrl } ?: detail.audioUrl,
+            streamUserAgent = primary.userAgent,
+            fallbackStreamUrls = verified.drop(1).map { it.url }.distinct(),
+            streamCandidates = verified,
+        )
+    }
+
+    private fun defaultProbeStreamUrl(url: String, userAgent: String): Boolean {
+        return runCatching {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent.ifBlank { VISIONOS_USER_AGENT })
+                .header("Accept", "*/*")
+            if (!url.contains(".m3u8", ignoreCase = true) && !url.contains("manifest", ignoreCase = true)) {
+                reqBuilder.header("Range", "bytes=0-0")
+            }
+            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                response.code in 200..299
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun parseInvidiousVideoDetail(videoId: String, rawJson: String): VideoDetail? {
+        return runCatching {
+            val root = json.parseToJsonElement(rawJson).jsonObject
+            val title = root["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "YouTube Video"
+            val author = root["author"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val authorId = root["authorId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val durationSec = root["lengthSeconds"]?.jsonPrimitive?.intOrNull ?: 0
+            val views = root["viewCount"]?.jsonPrimitive?.longOrNull ?: 0L
+            val description = root["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val hlsUrl = root["hlsUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val dashUrl = root["dashUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+            val thumb = root["videoThumbnails"]?.jsonArray
+                ?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+            val qualities = mutableListOf<VideoQualityOption>()
+            val candidates = mutableListOf<StreamCandidate>()
+
+            root["formatStreams"]?.jsonArray?.forEach { elem ->
+                val obj = elem.jsonObject
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@forEach
+                val label = obj["qualityLabel"]?.jsonPrimitive?.contentOrNull ?: "360p"
+                val height = Regex("""(\d+)""").find(label)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 360
+                qualities.add(
+                    VideoQualityOption(
+                        label = label,
+                        height = height,
+                        url = url,
+                        isVideoOnly = false,
+                        userAgent = WEB_USER_AGENT,
+                    ),
+                )
+                candidates.add(
+                    StreamCandidate(
+                        url = url,
+                        userAgent = WEB_USER_AGENT,
+                        label = label,
+                    ),
+                )
+            }
+
+            val adaptive = root["adaptiveFormats"]?.jsonArray.orEmpty()
+            val bestAudioUrl = adaptive.firstNotNullOfOrNull { elem ->
+                val obj = elem.jsonObject
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (type.startsWith("audio/")) {
+                    obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                } else null
+            }
+
+            adaptive.forEach { elem ->
+                val obj = elem.jsonObject
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (!type.startsWith("video/")) return@forEach
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@forEach
+                val label = obj["qualityLabel"]?.jsonPrimitive?.contentOrNull ?: "720p"
+                val height = Regex("""(\d+)""").find(label)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 720
+                qualities.add(
+                    VideoQualityOption(
+                        label = label,
+                        height = height,
+                        url = url,
+                        isVideoOnly = true,
+                        userAgent = WEB_USER_AGENT,
+                    ),
+                )
+                if (!bestAudioUrl.isNullOrBlank()) {
+                    candidates.add(
+                        StreamCandidate(
+                            url = url,
+                            userAgent = WEB_USER_AGENT,
+                            audioUrl = bestAudioUrl,
+                            label = label,
+                        ),
+                    )
+                }
+            }
+
+            if (!hlsUrl.isNullOrBlank()) {
+                candidates.add(StreamCandidate(url = hlsUrl, userAgent = WEB_USER_AGENT, isHls = true, label = "HLS"))
+            }
+            if (!dashUrl.isNullOrBlank()) {
+                candidates.add(StreamCandidate(url = dashUrl, userAgent = WEB_USER_AGENT, isDash = true, label = "DASH"))
+            }
+
+            val prioritized = prioritizeStreamCandidates(candidates)
+            val primaryUrl = prioritized.firstOrNull()?.url ?: return@runCatching null
+
+            VideoDetail(
+                video = VideoItem(
+                    videoId = videoId,
+                    title = title,
+                    channelName = author.ifBlank { "YouTube" },
+                    channelId = authorId,
+                    thumbnail = thumb,
+                    durationLabel = formatTime(durationSec),
+                    durationSec = durationSec,
+                    views = views,
+                    viewsLabel = if (views > 0) "${formatCompactCount(views)} ditonton" else "",
+                    description = description,
+                ),
+                streamUrl = primaryUrl,
+                audioUrl = bestAudioUrl,
+                hlsUrl = hlsUrl,
+                streamUserAgent = WEB_USER_AGENT,
+                fallbackStreamUrls = prioritized.drop(1).map { it.url },
+                qualities = qualities.sortedWith(compareBy<VideoQualityOption> { it.isVideoOnly }.thenByDescending { it.height }),
+                streamCandidates = prioritized,
+            )
+        }.getOrNull()
     }
 
     private fun prioritizeStreamCandidates(candidates: List<StreamCandidate>): List<StreamCandidate> {
@@ -1394,10 +1672,12 @@ class YouTubeRepository(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val WEB_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        const val VISIONOS_USER_AGENT =
+            "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X;)"
         const val IOS_USER_AGENT =
             "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         const val ANDROID_VR_USER_AGENT =
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         const val ANDROID_USER_AGENT =
             "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
         const val TVHTML5_SIMPLY_EMBEDDED_PLAYER_USER_AGENT =
@@ -1409,6 +1689,18 @@ class YouTubeRepository(
             "https://api.piped.private.coffee",
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.nosebs.ru"
+        )
+
+        val DEFAULT_INVIDIOUS_MIRRORS = listOf(
+            "https://inv.nadeko.net",
+            "https://invidious.nerdvpn.de",
+            "https://yewtu.be"
+        )
+
+        val DEFAULT_COBALT_INSTANCES = listOf(
+            "https://cobalt-api.meowing.de",
+            "https://cobalt-backend.canine.tools",
+            "https://api.cobalt.best"
         )
 
         private val HOME_REFRESH_SUFFIXES = listOf(

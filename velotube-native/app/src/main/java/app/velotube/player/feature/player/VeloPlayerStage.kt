@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -16,6 +20,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -79,6 +84,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -225,10 +231,20 @@ fun VeloPlayerStage(
 
     val webVideoId = uiState.activeVideoIdForWeb ?: uiState.activeVideo?.videoId
     if (uiState.useWebFallback && !webVideoId.isNullOrBlank()) {
+        BackHandler(enabled = uiState.isFullscreen) {
+            controller.exitFullscreen()
+        }
         Box(modifier = stageModifier) {
             YouTubeWebFallbackPlayer(
                 videoId = webVideoId,
+                controller = controller,
                 modifier = Modifier.fillMaxSize(),
+                isFullscreen = uiState.isFullscreen,
+                onFullscreenChange = { wantFs ->
+                    if (wantFs != uiState.isFullscreen) {
+                        controller.toggleFullscreen()
+                    }
+                },
             )
             // Minimal top-left minimize button so user can collapse without blocking WebView controls
             Row(
@@ -266,6 +282,27 @@ fun VeloPlayerStage(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
+            }
+            // Native fullscreen toggle button so users can enter/exit fullscreen reliably in WebView mode
+            IconButton(
+                onClick = { controller.toggleFullscreen() },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.62f)),
+            ) {
+                Icon(
+                    imageVector = if (uiState.isFullscreen) {
+                        Icons.Rounded.FullscreenExit
+                    } else {
+                        Icons.Rounded.Fullscreen
+                    },
+                    contentDescription = if (uiState.isFullscreen) "Keluar layar penuh" else "Layar penuh",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
         return
@@ -1188,13 +1225,34 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+/**
+ * Custom [WebView] that forces Chromium to keep treating the view as visible so `<video>`/`<audio>`
+ * playback does not freeze when the user presses Home or turns off the screen.
+ */
+private class BackgroundWebView(context: Context) : WebView(context) {
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(View.VISIBLE)
+    }
+}
+
+@UnstableApi
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun YouTubeWebFallbackPlayer(
     videoId: String,
+    controller: PlayerController,
     modifier: Modifier = Modifier,
+    isFullscreen: Boolean = false,
+    onFullscreenChange: (Boolean) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+    val currentOnFullscreenChange by rememberUpdatedState(onFullscreenChange)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
     val safeId = remember(videoId) { videoId.replace(Regex("[^a-zA-Z0-9_-]"), "") }
+    val baseUrl = "https://www.youtube.com"
     val html = remember(safeId) {
         """
         <!DOCTYPE html>
@@ -1204,28 +1262,194 @@ private fun YouTubeWebFallbackPlayer(
           <style>
             * { margin: 0; padding: 0; box-sizing: border-box; }
             html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
-            iframe { width: 100%; height: 100%; border: 0; }
+            #player { width: 100%; height: 100%; border: 0; }
           </style>
+          <script>
+            (function() {
+              try {
+                Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
+                Object.defineProperty(document, 'webkitHidden', { get: function() { return false; }, configurable: true });
+                Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
+                Object.defineProperty(document, 'webkitVisibilityState', { get: function() { return 'visible'; }, configurable: true });
+              } catch (e) {}
+              var blockEvents = ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur'];
+              var stop = function(ev) {
+                ev.stopImmediatePropagation();
+                ev.stopPropagation();
+              };
+              blockEvents.forEach(function(name) {
+                window.addEventListener(name, stop, true);
+                document.addEventListener(name, stop, true);
+              });
+            })();
+          </script>
         </head>
         <body>
-          <iframe
-            src="https://www.youtube-nocookie.com/embed/$safeId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-            referrerpolicy="strict-origin-when-cross-origin"
-            allowfullscreen>
-          </iframe>
+          <div id="player"></div>
+          <script src="https://www.youtube.com/iframe_api"></script>
+          <script>
+            var veloPlayer = null;
+            var veloPollTimer = null;
+
+            function sendState(isPlaying) {
+              try {
+                if (!veloPlayer || typeof veloPlayer.getCurrentTime !== 'function') return;
+                var cur = Number(veloPlayer.getCurrentTime()) || 0;
+                var dur = Number(veloPlayer.getDuration()) || 0;
+                if (window.VeloWebBridge) {
+                  window.VeloWebBridge.onState(!!isPlaying, cur, dur);
+                }
+              } catch (e) {}
+            }
+
+            function startPolling() {
+              stopPolling();
+              veloPollTimer = setInterval(function() {
+                sendState(true);
+              }, 500);
+            }
+
+            function stopPolling() {
+              if (veloPollTimer !== null) {
+                clearInterval(veloPollTimer);
+                veloPollTimer = null;
+              }
+            }
+
+            window.onYouTubeIframeAPIReady = function() {
+              veloPlayer = new YT.Player('player', {
+                videoId: '$safeId',
+                width: '100%',
+                height: '100%',
+                playerVars: {
+                  autoplay: 1,
+                  playsinline: 1,
+                  fs: 1,
+                  rel: 0,
+                  modestbranding: 1,
+                  enablejsapi: 1,
+                  origin: 'https://www.youtube.com'
+                },
+                events: {
+                  onReady: function(ev) {
+                    try {
+                      ev.target.playVideo();
+                    } catch (e) {}
+                    if (window.VeloWebBridge) {
+                      window.VeloWebBridge.onReady();
+                    }
+                    sendState(true);
+                  },
+                  onStateChange: function(ev) {
+                    if (ev.data === YT.PlayerState.PLAYING) {
+                      sendState(true);
+                      startPolling();
+                    } else if (ev.data === YT.PlayerState.PAUSED || ev.data === YT.PlayerState.BUFFERING) {
+                      stopPolling();
+                      sendState(false);
+                    } else if (ev.data === YT.PlayerState.ENDED) {
+                      stopPolling();
+                      sendState(false);
+                      if (window.VeloWebBridge) {
+                        window.VeloWebBridge.onEnded();
+                      }
+                    }
+                  },
+                  onError: function(ev) {
+                    stopPolling();
+                    if (window.VeloWebBridge) {
+                      window.VeloWebBridge.onError(Number(ev.data) || -1);
+                    }
+                  }
+                }
+              });
+            };
+
+            window.__veloCmd = function(cmd, arg) {
+              try {
+                if (!veloPlayer) return;
+                if (cmd === 'togglePlay') {
+                  var st = veloPlayer.getPlayerState();
+                  if (st === YT.PlayerState.PLAYING) {
+                    veloPlayer.pauseVideo();
+                  } else {
+                    veloPlayer.playVideo();
+                  }
+                } else if (cmd === 'play') {
+                  veloPlayer.playVideo();
+                } else if (cmd === 'pause') {
+                  veloPlayer.pauseVideo();
+                } else if (cmd === 'seekTo') {
+                  veloPlayer.seekTo(Number(arg) || 0, true);
+                  sendState(veloPlayer.getPlayerState() === YT.PlayerState.PLAYING);
+                } else if (cmd === 'setRate') {
+                  veloPlayer.setPlaybackRate(Number(arg) || 1.0);
+                }
+              } catch (e) {}
+            };
+          </script>
         </body>
         </html>
         """.trimIndent()
     }
 
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewRef by remember { mutableStateOf<BackgroundWebView?>(null) }
+    var customView by remember { mutableStateOf<View?>(null) }
+    var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var isLoading by remember(safeId) { mutableStateOf(true) }
     var webError by remember(safeId) { mutableStateOf<String?>(null) }
 
+    fun exitCustomView() {
+        val viewToRemove = customView
+        val callbackToNotify = customViewCallback
+        if (viewToRemove == null && callbackToNotify == null) return
+        customView = null
+        customViewCallback = null
+        val window = activity?.window
+        val decorView = window?.decorView as? FrameLayout
+        if (viewToRemove != null && decorView != null) {
+            decorView.removeView(viewToRemove)
+        }
+        callbackToNotify?.onCustomViewHidden()
+        if (activity != null && window != null) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            insetsController.show(WindowInsetsCompat.Type.systemBars())
+        }
+        if (currentIsFullscreen) {
+            currentOnFullscreenChange(false)
+        }
+    }
+
+    BackHandler(enabled = customView != null) {
+        exitCustomView()
+    }
+
+    // Wire Kotlin PlayerController commands into the WebView JS IFrame player on the main thread
+    DisposableEffect(webViewRef) {
+        val wv = webViewRef
+        val handler: (String, Double) -> Unit = { cmd, arg ->
+            val safeCmd = cmd.replace(Regex("[^a-zA-Z]"), "")
+            val safeArg = if (arg.isFinite()) arg else 0.0
+            wv?.post {
+                wv.evaluateJavascript("window.__veloCmd && window.__veloCmd('$safeCmd', $safeArg);", null)
+            }
+        }
+        if (wv != null) {
+            controller.webCommandHandler = handler
+        }
+        onDispose {
+            if (controller.webCommandHandler === handler) {
+                controller.webCommandHandler = null
+            }
+        }
+    }
+
     DisposableEffect(safeId) {
         onDispose {
+            exitCustomView()
             webViewRef?.apply {
+                removeJavascriptInterface("VeloWebBridge")
                 stopLoading()
                 loadUrl("about:blank")
                 destroy()
@@ -1238,7 +1462,7 @@ private fun YouTubeWebFallbackPlayer(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                WebView(ctx).apply {
+                BackgroundWebView(ctx).apply {
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1252,7 +1476,85 @@ private fun YouTubeWebFallbackPlayer(
                         useWideViewPort = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     }
-                    webChromeClient = WebChromeClient()
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun onState(isPlaying: Boolean, currentSec: Double, durationSec: Double) {
+                                mainHandler.post {
+                                    controller.onWebPlayerStateChanged(
+                                        isPlaying = isPlaying,
+                                        currentTimeMs = (currentSec * 1000.0).toLong(),
+                                        durationMs = (durationSec * 1000.0).toLong(),
+                                    )
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onEnded() {
+                                mainHandler.post {
+                                    controller.onWebVideoEnded()
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onReady() {
+                                mainHandler.post {
+                                    isLoading = false
+                                    webError = null
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onError(code: Int) {
+                                mainHandler.post {
+                                    isLoading = false
+                                    webError = "Pemutar YouTube mengembalikan error kode $code."
+                                }
+                            }
+                        },
+                        "VeloWebBridge",
+                    )
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                            if (view == null) {
+                                callback?.onCustomViewHidden()
+                                return
+                            }
+                            if (customView != null) {
+                                exitCustomView()
+                            }
+                            val window = activity?.window
+                            val decorView = window?.decorView as? FrameLayout
+                            if (decorView != null) {
+                                view.setBackgroundColor(android.graphics.Color.BLACK)
+                                decorView.addView(
+                                    view,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                                customView = view
+                                customViewCallback = callback
+                                activity.requestedOrientation =
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                val insetsController =
+                                    WindowCompat.getInsetsController(window, window.decorView)
+                                insetsController.systemBarsBehavior =
+                                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                                insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                                if (!currentIsFullscreen) {
+                                    currentOnFullscreenChange(true)
+                                }
+                            } else {
+                                callback?.onCustomViewHidden()
+                            }
+                        }
+
+                        override fun onHideCustomView() {
+                            exitCustomView()
+                        }
+                    }
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(
                             view: WebView?,
@@ -1291,7 +1593,7 @@ private fun YouTubeWebFallbackPlayer(
                         }
                     }
                     loadDataWithBaseURL(
-                        "https://www.youtube-nocookie.com",
+                        baseUrl,
                         html,
                         "text/html",
                         "utf-8",
@@ -1307,7 +1609,7 @@ private fun YouTubeWebFallbackPlayer(
                     isLoading = true
                     webError = null
                     wv.loadDataWithBaseURL(
-                        "https://www.youtube-nocookie.com",
+                        baseUrl,
                         html,
                         "text/html",
                         "utf-8",
@@ -1351,7 +1653,7 @@ private fun YouTubeWebFallbackPlayer(
                             webError = null
                             isLoading = true
                             webViewRef?.loadDataWithBaseURL(
-                                "https://www.youtube-nocookie.com",
+                                baseUrl,
                                 html,
                                 "text/html",
                                 "utf-8",

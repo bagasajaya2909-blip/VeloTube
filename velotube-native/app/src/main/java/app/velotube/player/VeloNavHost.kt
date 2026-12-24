@@ -336,6 +336,9 @@ fun VeloNavHost(
                                 mimeType = mimeType,
                             )
                         },
+                        onQuickDownload = { preferAudio ->
+                            viewModel.quickDownloadCurrentVideo(preferAudio)
+                        },
                         onPostComment = { text -> viewModel.postComment(activeWatch.video.videoId, text) },
                         onReplyComment = { parentId, text ->
                             viewModel.replyComment(activeWatch.video.videoId, parentId, text)

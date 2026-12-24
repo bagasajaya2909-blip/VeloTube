@@ -1,6 +1,7 @@
 package app.velotube.player
 
 import app.velotube.player.core.model.HomeCategory
+import app.velotube.player.core.model.StreamCandidate
 import app.velotube.player.core.network.YouTubeRepository
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
@@ -10,6 +11,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -292,5 +294,70 @@ class YouTubeRepositoryCacheTest {
         val cached = repo.getVideoDetail("dQw4w9WgXcQ", forceRefresh = false)
         assertEquals(first, cached)
         assertEquals(firstHits, playerHits.get())
+    }
+
+    @Test
+    fun filterVerifiedCandidatesDrops403AndKeepsPlayableStream() = runBlocking {
+        val repo = YouTubeRepository(
+            streamProbe = { url, _ -> url.contains("ok-visionos") },
+        )
+        val candidates = listOf(
+            StreamCandidate(
+                url = "https://rr1.googlevideo.com/videoplayback?id=403-ios",
+                userAgent = YouTubeRepository.IOS_USER_AGENT,
+                label = "360p",
+            ),
+            StreamCandidate(
+                url = "https://rr2.googlevideo.com/videoplayback?id=ok-visionos",
+                userAgent = YouTubeRepository.VISIONOS_USER_AGENT,
+                label = "720p",
+            ),
+        )
+        val verified = repo.filterVerifiedCandidates(candidates)
+        assertEquals(1, verified.size)
+        assertEquals(YouTubeRepository.VISIONOS_USER_AGENT, verified.first().userAgent)
+        assertTrue(verified.first().url.contains("ok-visionos"))
+    }
+
+    @Test
+    fun parseInvidiousVideoDetailExtractsProgressiveAndAdaptiveStreams() {
+        val repo = YouTubeRepository()
+        val raw = """
+            {
+              "title": "Test Invidious Video",
+              "author": "Test Channel",
+              "authorId": "UC123",
+              "lengthSeconds": 120,
+              "viewCount": 5000,
+              "formatStreams": [
+                {"url": "https://inv.example/prog360.mp4", "qualityLabel": "360p"}
+              ],
+              "adaptiveFormats": [
+                {"url": "https://inv.example/vid1080.mp4", "type": "video/mp4", "qualityLabel": "1080p"},
+                {"url": "https://inv.example/aud.m4a", "type": "audio/mp4"}
+              ]
+            }
+        """.trimIndent()
+        val detail = repo.parseInvidiousVideoDetail("dQw4w9WgXcQ", raw)
+        assertNotNull(detail)
+        assertEquals("https://inv.example/prog360.mp4", detail!!.streamUrl)
+        assertEquals(2, detail.streamCandidates.size)
+        assertEquals("https://inv.example/aud.m4a", detail.streamCandidates[1].audioUrl)
+    }
+
+    @Test
+    fun parseCobaltDownloadUrlHandlesTunnelRedirectStreamAndRejectsError() {
+        val repo = YouTubeRepository()
+        val tunnelJson = """{"status":"tunnel","url":"https://cobalt.example/tunnel/123","filename":"video.mp4"}"""
+        val redirectJson = """{"status":"redirect","url":"https://cdn.example/video.mp4"}"""
+        val streamJson = """{"status":"stream","url":"https://cdn.example/audio.mp3"}"""
+        val errorJson = """{"status":"error","error":{"code":"error.api.link.invalid"}}"""
+
+        assertEquals("https://cobalt.example/tunnel/123", repo.parseCobaltDownloadUrl(tunnelJson))
+        assertEquals("https://cdn.example/video.mp4", repo.parseCobaltDownloadUrl(redirectJson))
+        assertEquals("https://cdn.example/audio.mp3", repo.parseCobaltDownloadUrl(streamJson))
+        org.junit.Assert.assertNull(repo.parseCobaltDownloadUrl(errorJson))
+        org.junit.Assert.assertNull(repo.parseCobaltDownloadUrl("""{"status":"tunnel","url":""}"""))
+        org.junit.Assert.assertNull(repo.parseCobaltDownloadUrl("not-json"))
     }
 }

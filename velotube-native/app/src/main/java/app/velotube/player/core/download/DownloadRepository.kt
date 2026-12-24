@@ -2,6 +2,7 @@ package app.velotube.player.core.download
 
 import android.app.DownloadManager
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -15,8 +16,12 @@ import app.velotube.player.core.model.VideoItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class EnqueuedDownloadResult(
     val downloadId: Long,
@@ -29,6 +34,14 @@ class DownloadRepository(
     private val offlineDownloadDao: OfflineDownloadDao,
 ) {
     private val appContext = context.applicationContext
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     suspend fun enqueueMediaDownload(
         video: VideoItem,
@@ -37,19 +50,40 @@ class DownloadRepository(
         ext: String,
         mimeType: String,
         wifiOnly: Boolean = false,
+        userAgent: String = DEFAULT_UA,
     ): EnqueuedDownloadResult = withContext(Dispatchers.IO) {
         require(url.startsWith("https://") || url.startsWith("http://")) {
             "Tautan unduhan tidak valid"
         }
+
+        val safeName = sanitizeFilename(video.title, ext)
+        val effectiveUa = userAgent.ifBlank { DEFAULT_UA }
+
+        // Primary path: direct OkHttp streaming into MediaStore (or public Downloads on API < 29)
+        val directResult = runCatching {
+            downloadDirectWithOkHttp(
+                video = video,
+                url = url,
+                safeName = safeName,
+                formatLabel = formatLabel,
+                mimeType = mimeType,
+                userAgent = effectiveUa,
+            )
+        }.getOrNull()
+
+        if (directResult != null) {
+            return@withContext directResult
+        }
+
+        // Fallback path: Android DownloadManager with per-client User-Agent header
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
             ?: error("Android DownloadManager tidak tersedia")
 
-        val safeName = sanitizeFilename(video.title, ext)
         val request = DownloadManager.Request(Uri.parse(url)).apply {
             setTitle("${video.title.take(64)} ($formatLabel)")
             setDescription("Mengunduh lewat VeloTube")
             setMimeType(mimeType)
-            addRequestHeader("User-Agent", DEFAULT_UA)
+            addRequestHeader("User-Agent", effectiveUa)
             setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             setAllowedOverMetered(!wifiOnly)
             setAllowedOverRoaming(!wifiOnly)
@@ -81,6 +115,126 @@ class DownloadRepository(
             filename = safeName,
             savedPath = savedPath,
         )
+    }
+
+    private suspend fun downloadDirectWithOkHttp(
+        video: VideoItem,
+        url: String,
+        safeName: String,
+        formatLabel: String,
+        mimeType: String,
+        userAgent: String,
+    ): EnqueuedDownloadResult {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "*/*")
+            .get()
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code} saat mengunduh media")
+            }
+            val bodyStream = response.body?.byteStream()
+                ?: throw IOException("Body respons unduhan kosong")
+
+            val nowMs = System.currentTimeMillis()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = appContext.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("Gagal membuat entri MediaStore Downloads")
+
+                var bytesWritten = 0L
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        bytesWritten = bodyStream.copyTo(out, bufferSize = 64 * 1024)
+                    } ?: throw IOException("Gagal membuka OutputStream MediaStore")
+
+                    if (bytesWritten <= 0L) {
+                        throw IOException("File unduhan kosong (0 byte)")
+                    }
+
+                    val finalizeValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, finalizeValues, null, null)
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+
+                val rowId = runCatching { ContentUris.parseId(uri) }.getOrDefault(nowMs)
+                val contentUriStr = uri.toString()
+                offlineDownloadDao.upsert(
+                    OfflineDownloadEntity(
+                        id = "ms-$rowId",
+                        videoId = video.videoId,
+                        title = video.title.take(140),
+                        channelName = video.channelName.take(80),
+                        thumbnail = video.thumbnail,
+                        format = formatLabel,
+                        contentUri = contentUriStr,
+                        sizeBytes = bytesWritten,
+                        savedAtMs = nowMs,
+                    ),
+                )
+
+                return EnqueuedDownloadResult(
+                    downloadId = nowMs,
+                    filename = safeName,
+                    savedPath = contentUriStr,
+                )
+            } else {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    SUBFOLDER,
+                )
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw IOException("Gagal membuat folder unduhan $SUBFOLDER")
+                }
+                val destFile = File(dir, safeName)
+                var bytesWritten = 0L
+                try {
+                    destFile.outputStream().use { out ->
+                        bytesWritten = bodyStream.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                    if (bytesWritten <= 0L) {
+                        throw IOException("File unduhan kosong (0 byte)")
+                    }
+                } catch (e: Exception) {
+                    runCatching { if (destFile.exists()) destFile.delete() }
+                    throw e
+                }
+
+                val fileUriStr = Uri.fromFile(destFile).toString()
+                offlineDownloadDao.upsert(
+                    OfflineDownloadEntity(
+                        id = "file-${destFile.name.hashCode().toUInt().toString(16)}",
+                        videoId = video.videoId,
+                        title = video.title.take(140),
+                        channelName = video.channelName.take(80),
+                        thumbnail = video.thumbnail,
+                        format = formatLabel,
+                        contentUri = fileUriStr,
+                        sizeBytes = bytesWritten,
+                        savedAtMs = nowMs,
+                    ),
+                )
+
+                return EnqueuedDownloadResult(
+                    downloadId = nowMs,
+                    filename = safeName,
+                    savedPath = fileUriStr,
+                )
+            }
+        }
     }
 
     suspend fun syncAndListDownloads(): List<OfflineDownloadItem> = withContext(Dispatchers.IO) {
