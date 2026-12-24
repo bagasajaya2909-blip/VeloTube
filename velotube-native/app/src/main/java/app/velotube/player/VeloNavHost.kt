@@ -42,8 +42,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +96,29 @@ fun VeloNavHost(
 
     val isFullscreenOrPip = playbackState.isFullscreen || isInPipMode
     val showBottomBar = !isFullscreenOrPip && (watchState == null || isWatchMini)
+    val latestIsFullscreenOrPip by rememberUpdatedState(isFullscreenOrPip)
+    val latestIsInPipMode by rememberUpdatedState(isInPipMode)
+    val latestOnRequestPip by rememberUpdatedState(onRequestPip)
+
+    // Persistent movable player slot so Watch <-> MiniPlayer <-> Fullscreen <-> PiP
+    // reuse the exact same VeloPlayerStage (WebView / PlayerView) instance without reloading.
+    val sharedPlayerStage = remember(viewModel) {
+        movableContentOf {
+            VeloPlayerStage(
+                controller = viewModel.playerController,
+                modifier = Modifier.fillMaxSize(),
+                onRequestPip = if (latestIsInPipMode) null else latestOnRequestPip,
+                onNextVideo = { viewModel.playNextRelated() },
+                onRetry = { viewModel.retryCurrentVideo() },
+                onMinimize = {
+                    if (latestIsFullscreenOrPip) {
+                        viewModel.playerController.exitFullscreen()
+                    }
+                    viewModel.collapseWatchToMini()
+                },
+            )
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         if (!isFullscreenOrPip) {
@@ -223,6 +248,7 @@ fun VeloNavHost(
                                     viewModel.selectSubscriptionChannel(channelId)
                                     viewModel.selectTab(VeloTab.SUBSCRIPTIONS)
                                 },
+                                onOpenVideo = { video -> viewModel.openVideo(video) },
                             )
 
                             VeloTab.SUBSCRIPTIONS -> SubscriptionsScreen(
@@ -264,16 +290,9 @@ fun VeloNavHost(
         val activeWatch = watchState
         if (activeWatch != null) {
             if (isFullscreenOrPip) {
-                VeloPlayerStage(
-                    controller = viewModel.playerController,
-                    modifier = Modifier.fillMaxSize(),
-                    onRequestPip = if (isInPipMode) null else onRequestPip,
-                    onNextVideo = { viewModel.playNextRelated() },
-                    onMinimize = {
-                        viewModel.playerController.exitFullscreen()
-                        viewModel.collapseWatchToMini()
-                    },
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    sharedPlayerStage()
+                }
             } else {
                 Box(
                     modifier = if (isWatchMini) {
@@ -322,12 +341,7 @@ fun VeloNavHost(
                             viewModel.replyComment(activeWatch.video.videoId, parentId, text)
                         },
                         playerSlot = { _ ->
-                            VeloPlayerStage(
-                                controller = viewModel.playerController,
-                                onRequestPip = onRequestPip,
-                                onNextVideo = { viewModel.playNextRelated() },
-                                onMinimize = { viewModel.collapseWatchToMini() },
-                            )
+                            sharedPlayerStage()
                         },
                     )
                 }

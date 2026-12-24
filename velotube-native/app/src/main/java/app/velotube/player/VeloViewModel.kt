@@ -43,6 +43,7 @@ import app.velotube.player.feature.library.LibraryYouUiState
 import app.velotube.player.feature.library.SubscriptionFilter
 import app.velotube.player.feature.library.SubscriptionsUiState
 import app.velotube.player.feature.watch.WatchUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -56,6 +57,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -620,6 +622,8 @@ class VeloViewModel(
     }
 
     fun openVideo(video: VideoItem) {
+        watchLoadJob?.cancel()
+        playerController.stopPlayback()
         _isWatchMini.value = false
         _watchState.value = WatchUiState(
             video = video,
@@ -633,23 +637,37 @@ class VeloViewModel(
             watchedProgressMap = watchedProgressMap,
         )
 
-        watchLoadJob?.cancel()
         watchLoadJob = viewModelScope.launch {
-            val detailDeferred = async { repository.getVideoDetail(video.videoId) }
+            val targetVideoId = video.videoId
+            val detailDeferred = async { repository.getVideoDetail(targetVideoId) }
             val segmentsDeferred = async {
                 if (_preferencesState.value.sponsorBlockEnabled) {
-                    sponsorBlock.getSegments(video.videoId)
+                    sponsorBlock.getSegments(targetVideoId)
                 } else {
                     emptyList()
                 }
             }
-            val dislikesDeferred = async { rydClient.getDislikes(video.videoId) }
-            val commentsDeferred = async { repository.getComments(video.videoId) }
+            val dislikesDeferred = async { rydClient.getDislikes(targetVideoId) }
+            val commentsDeferred = async { repository.getComments(targetVideoId) }
 
-            val detail = detailDeferred.await()
+            val detail = runCatching {
+                withTimeoutOrNull(18_000L) {
+                    detailDeferred.await()
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+            }.getOrNull()
+
+            if (detail == null && detailDeferred.isActive) {
+                detailDeferred.cancel()
+            }
+
+            // Stale videoId guard: ignore late extraction results after switching videos
+            if (_watchState.value?.video?.videoId != targetVideoId) return@launch
+
             val effectiveVideo = detail?.video ?: video
             _watchState.update { state ->
-                if (state?.video?.videoId != video.videoId) return@update state
+                if (state?.video?.videoId != targetVideoId) return@update state
                 state.copy(
                     video = effectiveVideo,
                     detail = detail,
@@ -661,14 +679,15 @@ class VeloViewModel(
             }
 
             // Start playback immediately — never block waiting for comments/RYD/SponsorBlock!
-            if (detail != null && (
-                    !detail.streamUrl.isNullOrBlank() ||
-                        !detail.hlsUrl.isNullOrBlank() ||
-                        !detail.audioUrl.isNullOrBlank() ||
-                        detail.fallbackStreamUrls.isNotEmpty() ||
-                        detail.qualities.isNotEmpty()
-                    )
-            ) {
+            val hasPlayableStream = detail != null && (
+                !detail.streamUrl.isNullOrBlank() ||
+                    !detail.hlsUrl.isNullOrBlank() ||
+                    !detail.audioUrl.isNullOrBlank() ||
+                    detail.fallbackStreamUrls.isNotEmpty() ||
+                    detail.qualities.isNotEmpty() ||
+                    detail.streamCandidates.isNotEmpty()
+                )
+            if (hasPlayableStream && detail != null) {
                 playerController.playVideo(detail, emptyList())
             } else {
                 playerController.triggerWebFallback(
@@ -766,6 +785,13 @@ class VeloViewModel(
         playerController.exitFullscreen()
         _watchState.value = null
         _isWatchMini.value = false
+    }
+
+    fun retryCurrentVideo() {
+        val activeVideo = _watchState.value?.video ?: return
+        watchLoadJob?.cancel()
+        playerController.stopPlayback()
+        openVideo(activeVideo)
     }
 
     fun seekToChapter(chapter: VideoChapter) {

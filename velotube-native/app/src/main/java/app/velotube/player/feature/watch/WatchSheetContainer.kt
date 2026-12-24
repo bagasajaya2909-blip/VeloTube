@@ -34,7 +34,6 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Headphones
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
@@ -306,21 +305,6 @@ fun WatchSheetContainer(
                         },
                 ) {
                     playerSlot(false)
-
-                    // Subtle top-left collapse affordance
-                    IconButton(
-                        onClick = onCollapseToMini,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                            .size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "Perkecil ke pemutar mini",
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    }
                 }
 
                 WatchDetailsPanel(

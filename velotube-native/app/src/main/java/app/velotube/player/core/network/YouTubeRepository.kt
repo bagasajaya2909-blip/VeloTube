@@ -3,6 +3,7 @@ package app.velotube.player.core.network
 import app.velotube.player.core.model.ChannelSubscription
 import app.velotube.player.core.model.FeedPage
 import app.velotube.player.core.model.HomeCategory
+import app.velotube.player.core.model.StreamCandidate
 import app.velotube.player.core.model.VideoChapter
 import app.velotube.player.core.model.VideoDetail
 import app.velotube.player.core.model.VideoItem
@@ -13,7 +14,9 @@ import app.velotube.player.core.model.formatTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -289,9 +292,9 @@ class YouTubeRepository(
             getCached(detailCache, cacheKey)?.let { return@withContext it }
         }
 
-        // 1) PRIMARY: Direct YouTube InnerTube player (IOS HLS + ANDROID_VR MP4 + ANDROID MP4)
+        // 1) PRIMARY: Direct YouTube InnerTube player (parallel IOS + ANDROID_VR + ANDROID + TVHTML5_SIMPLY_EMBEDDED_PLAYER)
         val innerTubeDetail = fetchInnerTubeVideoDetail(cleanId)
-        if (innerTubeDetail != null) {
+        if (innerTubeDetail != null && hasPlayableStream(innerTubeDetail)) {
             // Enrich with related videos & chapters from InnerTube /next if missing
             val enriched = if (innerTubeDetail.related.isEmpty()) {
                 val related = runCatching { fetchInnerTubeRelated(cleanId) }.getOrDefault(emptyList())
@@ -303,27 +306,44 @@ class YouTubeRepository(
             return@withContext enriched
         }
 
-        // 2) SECONDARY: Working Piped mirrors
-        for (mirror in pipedMirrors) {
-            val url = "${mirror.trimEnd('/')}/streams/$cleanId"
-            val body = executeGet(url, forceRefresh = forceRefresh) ?: continue
-            val parsed = parsePipedStreamDetail(cleanId, body)
-            if (parsed != null && (!parsed.streamUrl.isNullOrBlank() || !parsed.hlsUrl.isNullOrBlank() || parsed.qualities.isNotEmpty())) {
-                detailCache[cacheKey] = CacheEntry(parsed, System.currentTimeMillis())
-                return@withContext parsed
-            }
+        // 2) SECONDARY: Working Piped mirrors (parallel with 5s timeout per mirror)
+        val pipedResults = coroutineScope {
+            pipedMirrors.map { mirror ->
+                async {
+                    withTimeoutOrNull(5_000L) {
+                        val url = "${mirror.trimEnd('/')}/streams/$cleanId"
+                        val body = executeGet(url, forceRefresh = forceRefresh) ?: return@withTimeoutOrNull null
+                        val parsed = parsePipedStreamDetail(cleanId, body)
+                        if (parsed != null && hasPlayableStream(parsed)) parsed else null
+                    }
+                }
+            }.awaitAll()
+        }
+        val pipedDetail = pipedResults.firstOrNull { it != null }
+        if (pipedDetail != null) {
+            detailCache[cacheKey] = CacheEntry(pipedDetail, System.currentTimeMillis())
+            return@withContext pipedDetail
         }
 
         // 3) LAST RESORT: oEmbed metadata (player will automatically use WebView fallback!)
+        // Do NOT cache metadata-only fallbacks so subsequent retries can resolve real streams.
         val oembed = fetchOEmbed(cleanId, forceRefresh = forceRefresh)
         if (oembed != null) {
             val related = runCatching { fetchInnerTubeRelated(cleanId) }.getOrDefault(emptyList())
             val result = oembed.copy(related = related)
-            detailCache[cacheKey] = CacheEntry(result, System.currentTimeMillis())
+            if (hasPlayableStream(result)) {
+                detailCache[cacheKey] = CacheEntry(result, System.currentTimeMillis())
+            }
             return@withContext result
         }
 
         null
+    }
+
+    private fun hasPlayableStream(detail: VideoDetail): Boolean {
+        return !detail.streamUrl.isNullOrBlank() ||
+            !detail.hlsUrl.isNullOrBlank() ||
+            detail.streamCandidates.isNotEmpty()
     }
 
     suspend fun getComments(
@@ -368,99 +388,162 @@ class YouTubeRepository(
     }
 
     // region InnerTube Player (Direct Adaptive HLS & Progressive MP4)
-    private fun fetchInnerTubeVideoDetail(videoId: String): VideoDetail? {
-        val iosResult = queryInnerTubePlayer(
-            videoId = videoId,
-            client = buildJsonObject {
-                put("clientName", "IOS")
-                put("clientVersion", "20.10.4")
-                put("deviceMake", "Apple")
-                put("deviceModel", "iPhone16,2")
-                put("osName", "iPhone")
-                put("osVersion", "18.3.2.22D82")
-                put("hl", "id")
-                put("gl", "ID")
-            },
-            userAgent = IOS_USER_AGENT,
-        )
-
-        val vrResult = queryInnerTubePlayer(
-            videoId = videoId,
-            client = buildJsonObject {
-                put("clientName", "ANDROID_VR")
-                put("clientVersion", "1.60.19")
-                put("deviceMake", "Oculus")
-                put("deviceModel", "Quest 3")
-                put("osName", "Android")
-                put("osVersion", "12L")
-                put("hl", "id")
-                put("gl", "ID")
-            },
-            userAgent = ANDROID_VR_USER_AGENT,
-        )
-
-        val androidResult = if (iosResult == null && vrResult == null) {
-            queryInnerTubePlayer(
-                videoId = videoId,
-                client = buildJsonObject {
-                    put("clientName", "ANDROID")
-                    put("clientVersion", "20.10.38")
-                    put("androidSdkVersion", 35)
-                    put("hl", "id")
-                    put("gl", "ID")
-                },
-                userAgent = ANDROID_USER_AGENT,
-            )
-        } else {
-            null
+    private suspend fun fetchInnerTubeVideoDetail(videoId: String): VideoDetail? = coroutineScope {
+        val iosDeferred = async {
+            withTimeoutOrNull(8_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "IOS")
+                        put("clientVersion", "20.10.4")
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("osName", "iPhone")
+                        put("osVersion", "18.3.2.22D82")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = IOS_USER_AGENT,
+                    clientNameHeader = "5",
+                    clientVersionHeader = "20.10.4",
+                )
+            }
         }
 
-        val primary = iosResult ?: vrResult ?: androidResult ?: return null
-        val secondary = when (primary) {
-            iosResult -> vrResult
-            vrResult -> iosResult
-            else -> null
+        val vrDeferred = async {
+            withTimeoutOrNull(8_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "ANDROID_VR")
+                        put("clientVersion", "1.60.19")
+                        put("deviceMake", "Oculus")
+                        put("deviceModel", "Quest 3")
+                        put("osName", "Android")
+                        put("osVersion", "12L")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = ANDROID_VR_USER_AGENT,
+                    clientNameHeader = "28",
+                    clientVersionHeader = "1.60.19",
+                )
+            }
         }
 
-        val hlsUrl = primary.hlsUrl ?: secondary?.hlsUrl
-        val mergedQualities = (primary.qualities + secondary?.qualities.orEmpty())
-            .distinctBy { it.label + it.isVideoOnly }
+        val androidDeferred = async {
+            withTimeoutOrNull(8_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "ANDROID")
+                        put("clientVersion", "20.10.38")
+                        put("androidSdkVersion", 35)
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = ANDROID_USER_AGENT,
+                    clientNameHeader = "3",
+                    clientVersionHeader = "20.10.38",
+                )
+            }
+        }
+
+        val tvEmbedDeferred = async {
+            withTimeoutOrNull(8_000L) {
+                queryInnerTubePlayer(
+                    videoId = videoId,
+                    client = buildJsonObject {
+                        put("clientName", "TVHTML5_SIMPLY_EMBEDDED_PLAYER")
+                        put("clientVersion", "2.0")
+                        put("hl", "id")
+                        put("gl", "ID")
+                    },
+                    userAgent = TVHTML5_SIMPLY_EMBEDDED_PLAYER_USER_AGENT,
+                    clientNameHeader = "85",
+                    clientVersionHeader = "2.0",
+                )
+            }
+        }
+
+        val results = listOfNotNull(
+            iosDeferred.await(),
+            vrDeferred.await(),
+            androidDeferred.await(),
+            tvEmbedDeferred.await(),
+        )
+        val primary = results.firstOrNull() ?: return@coroutineScope null
+
+        val hlsCandidate = results.firstNotNullOfOrNull { detail ->
+            detail.streamCandidates.firstOrNull { it.isHls }
+        }
+        val hlsUrl = hlsCandidate?.url ?: results.firstNotNullOfOrNull { it.hlsUrl }
+        val bestAudio = results.firstNotNullOfOrNull { it.audioUrl }
+
+        val mergedQualities = results
+            .flatMap { it.qualities }
+            .distinctBy { "${it.label}_${it.isVideoOnly}_${it.url}" }
             .sortedWith(compareBy<VideoQualityOption> { it.isVideoOnly }.thenByDescending { it.height })
 
-        val bestAudio = primary.audioUrl ?: secondary?.audioUrl
-        val bestProgressive = mergedQualities.firstOrNull { !it.isVideoOnly }?.url
-        val primaryStream = hlsUrl ?: bestProgressive ?: mergedQualities.firstOrNull()?.url
+        val allCandidates = results.flatMap { it.streamCandidates }
+        val mergedCandidates = prioritizeStreamCandidates(allCandidates)
 
-        if (primaryStream.isNullOrBlank()) return null
+        val primaryCandidate = mergedCandidates.firstOrNull()
+        val bestProgressive = mergedQualities.firstOrNull { !it.isVideoOnly }?.url
+        val primaryStream = primaryCandidate?.url
+            ?: hlsUrl
+            ?: bestProgressive
+            ?: mergedQualities.firstOrNull()?.url
+
+        if (primaryStream.isNullOrBlank()) return@coroutineScope null
 
         val fallbacks = buildList {
+            mergedCandidates.forEach { add(it.url) }
             if (!hlsUrl.isNullOrBlank()) add(hlsUrl)
             mergedQualities.filter { !it.isVideoOnly }.forEach { add(it.url) }
-            if (!bestProgressive.isNullOrBlank()) add(bestProgressive)
-            primary.fallbackStreamUrls.forEach { add(it) }
-            secondary?.fallbackStreamUrls?.forEach { add(it) }
+            results.forEach { r -> r.fallbackStreamUrls.forEach { add(it) } }
         }.distinct().filter { it != primaryStream }
 
-        val finalUserAgent = if (!hlsUrl.isNullOrBlank() && iosResult?.hlsUrl != null) {
-            IOS_USER_AGENT
-        } else {
-            primary.streamUserAgent ?: ANDROID_VR_USER_AGENT
-        }
+        val finalUserAgent = primaryCandidate?.userAgent
+            ?: primary.streamUserAgent
+            ?: ANDROID_VR_USER_AGENT
 
-        return primary.copy(
+        primary.copy(
             streamUrl = primaryStream,
             audioUrl = bestAudio,
             hlsUrl = hlsUrl,
             streamUserAgent = finalUserAgent,
             fallbackStreamUrls = fallbacks,
             qualities = mergedQualities,
+            streamCandidates = mergedCandidates,
         )
+    }
+
+    private fun prioritizeStreamCandidates(candidates: List<StreamCandidate>): List<StreamCandidate> {
+        val progressive = mutableListOf<StreamCandidate>()
+        val hls = mutableListOf<StreamCandidate>()
+        val adaptiveWithAudio = mutableListOf<StreamCandidate>()
+        val dash = mutableListOf<StreamCandidate>()
+
+        for (c in candidates) {
+            if (c.url.isBlank()) continue
+            when {
+                !c.isHls && !c.isDash && c.audioUrl == null -> progressive.add(c)
+                c.isHls -> hls.add(c)
+                !c.isHls && !c.isDash && !c.audioUrl.isNullOrBlank() -> adaptiveWithAudio.add(c)
+                c.isDash -> dash.add(c)
+            }
+        }
+
+        return (progressive + hls + adaptiveWithAudio + dash).distinctBy { it.url }
     }
 
     private fun queryInnerTubePlayer(
         videoId: String,
         client: JsonObject,
         userAgent: String,
+        clientNameHeader: String,
+        clientVersionHeader: String,
     ): VideoDetail? {
         val payload = buildJsonObject {
             put("context", buildJsonObject { put("client", client) })
@@ -472,6 +555,8 @@ class YouTubeRepository(
             url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
             jsonBody = payload.toString(),
             userAgent = userAgent,
+            clientNameHeader = clientNameHeader,
+            clientVersionHeader = clientVersionHeader,
         ) ?: return null
         return parseInnerTubePlayerResponse(videoId, body, userAgent)
     }
@@ -488,6 +573,7 @@ class YouTubeRepository(
 
             val streamingData = root["streamingData"]?.jsonObject ?: return@runCatching null
             val hlsUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val dashUrl = streamingData["dashManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
             val videoDetails = root["videoDetails"]?.jsonObject
             val title = videoDetails?.get("title")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -527,6 +613,7 @@ class YouTubeRepository(
                         width = width,
                         height = height,
                         isVideoOnly = false,
+                        userAgent = userAgent,
                     ),
                 )
             }
@@ -563,6 +650,7 @@ class YouTubeRepository(
                             width = width,
                             height = height,
                             isVideoOnly = true,
+                            userAgent = userAgent,
                         ),
                     )
                 }
@@ -572,12 +660,70 @@ class YouTubeRepository(
                 .distinctBy { "${it.label}_${it.isVideoOnly}" }
                 .sortedWith(compareBy<VideoQualityOption> { it.isVideoOnly }.thenByDescending { it.height })
 
-            val primaryStream = hlsUrl ?: progressiveUrls.firstOrNull() ?: bestAudioUrl
+            val candidates = prioritizeStreamCandidates(
+                buildList {
+                    dedupedQualities.filter { !it.isVideoOnly }.forEach { q ->
+                        add(
+                            StreamCandidate(
+                                url = q.url,
+                                userAgent = userAgent,
+                                isHls = false,
+                                isDash = false,
+                                label = q.label,
+                            )
+                        )
+                    }
+                    if (!hlsUrl.isNullOrBlank()) {
+                        add(
+                            StreamCandidate(
+                                url = hlsUrl,
+                                userAgent = userAgent,
+                                isHls = true,
+                                isDash = false,
+                                label = "HLS",
+                            )
+                        )
+                    }
+                    if (!bestAudioUrl.isNullOrBlank()) {
+                        dedupedQualities.filter { it.isVideoOnly }.forEach { q ->
+                            add(
+                                StreamCandidate(
+                                    url = q.url,
+                                    userAgent = userAgent,
+                                    audioUrl = bestAudioUrl,
+                                    isHls = false,
+                                    isDash = false,
+                                    label = q.label,
+                                )
+                            )
+                        }
+                    }
+                    if (!dashUrl.isNullOrBlank()) {
+                        add(
+                            StreamCandidate(
+                                url = dashUrl,
+                                userAgent = userAgent,
+                                isHls = false,
+                                isDash = true,
+                                label = "DASH",
+                            )
+                        )
+                    }
+                }
+            )
+
+            val primaryStream = candidates.firstOrNull()?.url
+                ?: hlsUrl
+                ?: progressiveUrls.firstOrNull()
+                ?: bestAudioUrl
+                ?: dashUrl
                 ?: return@runCatching null
 
             val fallbacks = buildList {
+                candidates.forEach { add(it.url) }
                 progressiveUrls.forEach { add(it) }
                 if (!hlsUrl.isNullOrBlank()) add(hlsUrl)
+                if (!dashUrl.isNullOrBlank()) add(dashUrl)
             }.distinct().filter { it != primaryStream }
 
             VideoDetail(
@@ -602,6 +748,7 @@ class YouTubeRepository(
                 fallbackStreamUrls = fallbacks,
                 qualities = dedupedQualities,
                 chapters = parseChaptersFromDescription(description),
+                streamCandidates = candidates,
             )
         }.getOrNull()
     }
@@ -688,6 +835,8 @@ class YouTubeRepository(
             url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
             jsonBody = payload.toString(),
             userAgent = WEB_USER_AGENT,
+            clientNameHeader = "1",
+            clientVersionHeader = "2.20250312.04.00",
         ) ?: return FeedPage()
 
         return parseInnerTubeSearchResponse(body)
@@ -728,6 +877,8 @@ class YouTubeRepository(
             url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
             jsonBody = payload.toString(),
             userAgent = WEB_USER_AGENT,
+            clientNameHeader = "1",
+            clientVersionHeader = "2.20250312.04.00",
         ) ?: return emptyList()
 
         return runCatching {
@@ -787,16 +938,29 @@ class YouTubeRepository(
         }.getOrNull()
     }
 
-    private fun executePostJson(url: String, jsonBody: String, userAgent: String): String? {
-        val req = Request.Builder()
+    private fun executePostJson(
+        url: String,
+        jsonBody: String,
+        userAgent: String,
+        clientNameHeader: String? = null,
+        clientVersionHeader: String? = null,
+    ): String? {
+        val builder = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
             .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Content-Type", "application/json")
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        if (!clientNameHeader.isNullOrBlank()) {
+            builder.header("X-YouTube-Client-Name", clientNameHeader)
+        }
+        if (!clientVersionHeader.isNullOrBlank()) {
+            builder.header("X-YouTube-Client-Version", clientVersionHeader)
+        }
         return runCatching {
-            httpClient.newCall(req).execute().use { response ->
+            httpClient.newCall(builder.build()).execute().use { response ->
                 if (!response.isSuccessful) return@use null
                 response.body?.string()
             }
@@ -869,6 +1033,7 @@ class YouTubeRepository(
             val description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val uploadDate = obj["uploadDate"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val hlsUrl = obj["hls"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val dashUrl = obj["dash"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             val isLive = obj["livestream"]?.jsonPrimitive?.booleanOrNull ?: (duration < 0)
 
             val videoStreams = obj["videoStreams"]?.jsonArray.orEmpty()
@@ -886,7 +1051,8 @@ class YouTubeRepository(
                     mimeType = mime,
                     width = width,
                     height = height,
-                    isVideoOnly = videoOnly
+                    isVideoOnly = videoOnly,
+                    userAgent = WEB_USER_AGENT
                 )
             }
 
@@ -901,11 +1067,63 @@ class YouTubeRepository(
                 .maxByOrNull { it.second }
                 ?.first
 
+            val candidates = prioritizeStreamCandidates(
+                buildList {
+                    qualities.filter { !it.isVideoOnly }.forEach { q ->
+                        add(
+                            StreamCandidate(
+                                url = q.url,
+                                userAgent = WEB_USER_AGENT,
+                                isHls = false,
+                                isDash = false,
+                                label = q.label,
+                            )
+                        )
+                    }
+                    if (!hlsUrl.isNullOrBlank()) {
+                        add(
+                            StreamCandidate(
+                                url = hlsUrl,
+                                userAgent = WEB_USER_AGENT,
+                                isHls = true,
+                                isDash = false,
+                                label = "HLS",
+                            )
+                        )
+                    }
+                    if (!audioUrl.isNullOrBlank()) {
+                        qualities.filter { it.isVideoOnly }.forEach { q ->
+                            add(
+                                StreamCandidate(
+                                    url = q.url,
+                                    userAgent = WEB_USER_AGENT,
+                                    audioUrl = audioUrl,
+                                    isHls = false,
+                                    isDash = false,
+                                    label = q.label,
+                                )
+                            )
+                        }
+                    }
+                    if (!dashUrl.isNullOrBlank()) {
+                        add(
+                            StreamCandidate(
+                                url = dashUrl,
+                                userAgent = WEB_USER_AGENT,
+                                isHls = false,
+                                isDash = true,
+                                label = "DASH",
+                            )
+                        )
+                    }
+                }
+            )
+
             val bestProgressive = qualities
                 .filter { !it.isVideoOnly }
                 .maxByOrNull { it.height }
                 ?.url
-            val streamUrl = hlsUrl ?: bestProgressive ?: qualities.firstOrNull()?.url
+            val streamUrl = candidates.firstOrNull()?.url ?: hlsUrl ?: bestProgressive ?: qualities.firstOrNull()?.url
 
             val chapters = obj["chapters"]?.jsonArray.orEmpty().mapNotNull { el ->
                 val c = el.jsonObject
@@ -957,12 +1175,13 @@ class YouTubeRepository(
                 audioUrl = audioUrl,
                 hlsUrl = hlsUrl,
                 streamUserAgent = WEB_USER_AGENT,
-                fallbackStreamUrls = qualities.filter { !it.isVideoOnly }.map { it.url }.distinct().filter { it != streamUrl },
+                fallbackStreamUrls = candidates.map { it.url }.distinct().filter { it != streamUrl },
                 qualities = qualities,
                 chapters = chapters,
                 related = related,
                 channelAvatar = uploaderAvatar,
-                subscriberCount = subCountText
+                subscriberCount = subCountText,
+                streamCandidates = candidates
             )
         }.getOrNull()
     }
@@ -1181,6 +1400,8 @@ class YouTubeRepository(
             "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         const val ANDROID_USER_AGENT =
             "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
+        const val TVHTML5_SIMPLY_EMBEDDED_PLAYER_USER_AGENT =
+            "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36"
 
         const val DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000L
 
@@ -1222,6 +1443,7 @@ class YouTubeRepository(
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 }

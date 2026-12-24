@@ -1,5 +1,11 @@
 package app.velotube.player.feature.feed
 
+import android.annotation.SuppressLint
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
@@ -36,6 +42,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Comment
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.ThumbDown
@@ -54,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +81,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import app.velotube.player.core.model.DislikeStats
 import app.velotube.player.core.model.VideoItem
 import app.velotube.player.core.model.YouTubeComment
@@ -112,6 +121,7 @@ fun ShortsScreen(
     onToggleSubscribe: (VideoItem) -> Unit,
     onLoadMore: () -> Unit = {},
     onChannelClick: (String) -> Unit = {},
+    onOpenVideo: (VideoItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var activeCommentsVideo by remember { mutableStateOf<VideoItem?>(null) }
@@ -180,10 +190,12 @@ fun ShortsScreen(
                     val isSaved = short.videoId in uiState.savedVideoIds
                     val isSubscribed = short.channelId in uiState.subscribedChannelIds
                     val stats = uiState.dislikeStatsByVideoId[short.videoId]
+                    val isCurrentPage = page == pagerState.currentPage
 
                     ShortPageItem(
                         video = short,
                         stats = stats,
+                        isCurrentPage = isCurrentPage,
                         isLiked = isLiked,
                         isDisliked = isDisliked,
                         isSaved = isSaved,
@@ -198,6 +210,7 @@ fun ShortsScreen(
                         onShare = { onShare(short) },
                         onToggleSubscribe = { onToggleSubscribe(short) },
                         onChannelClick = { onChannelClick(short.channelId) },
+                        onOpenVideo = { onOpenVideo(short) },
                     )
                 }
             }
@@ -243,10 +256,12 @@ fun ShortsScreen(
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun ShortPageItem(
     video: VideoItem,
     stats: DislikeStats?,
+    isCurrentPage: Boolean,
     isLiked: Boolean,
     isDisliked: Boolean,
     isSaved: Boolean,
@@ -258,6 +273,7 @@ private fun ShortPageItem(
     onShare: () -> Unit,
     onToggleSubscribe: () -> Unit,
     onChannelClick: () -> Unit,
+    onOpenVideo: () -> Unit,
 ) {
     var titleExpanded by remember(video.videoId) { mutableStateOf(false) }
     var showHeartBurst by remember(video.videoId) { mutableStateOf(false) }
@@ -290,12 +306,92 @@ private fun ShortPageItem(
                 )
             },
     ) {
+        // Poster / fallback thumbnail behind the inline player
         AsyncImage(
             model = video.thumbnail,
             contentDescription = video.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
+
+        // Lightweight inline Shorts WebView playback on the active page only
+        if (isCurrentPage) {
+            val safeId = remember(video.videoId) {
+                video.videoId.replace(Regex("[^A-Za-z0-9_-]"), "")
+            }
+            var webViewRef by remember(safeId) { mutableStateOf<WebView?>(null) }
+            val embedUrl = remember(safeId) {
+                "https://www.youtube.com/embed/$safeId?autoplay=1&loop=1&playlist=$safeId&playsinline=1&controls=1&rel=0&modestbranding=1"
+            }
+            val embedHtml = remember(embedUrl) {
+                """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+                  <style>
+                    html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+                    iframe{position:fixed;inset:0;width:100%;height:100%;border:0;}
+                  </style>
+                </head>
+                <body>
+                  <iframe src="$embedUrl" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+                </body>
+                </html>
+                """.trimIndent()
+            }
+
+            AndroidView(
+                factory = { context ->
+                    WebView(context).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        webChromeClient = WebChromeClient()
+                        webViewClient = WebViewClient()
+                        tag = safeId
+                        loadDataWithBaseURL(
+                            "https://www.youtube.com",
+                            embedHtml,
+                            "text/html",
+                            "utf-8",
+                            null,
+                        )
+                        webViewRef = this
+                    }
+                },
+                update = { wv ->
+                    if (wv.tag != safeId) {
+                        wv.tag = safeId
+                        wv.loadDataWithBaseURL(
+                            "https://www.youtube.com",
+                            embedHtml,
+                            "text/html",
+                            "utf-8",
+                            null,
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            DisposableEffect(safeId) {
+                onDispose {
+                    webViewRef?.apply {
+                        stopLoading()
+                        loadUrl("about:blank")
+                        destroy()
+                    }
+                    webViewRef = null
+                }
+            }
+        }
 
         // Subtle top/bottom gradient scrims for guaranteed legibility over video frames
         Box(
@@ -347,6 +443,13 @@ private fun ShortPageItem(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            GlassActionButton(
+                icon = Icons.Rounded.OpenInFull,
+                label = "Buka Penuh",
+                isActive = false,
+                contentDescription = "Buka Penuh",
+                onClick = onOpenVideo,
+            )
             GlassActionButton(
                 icon = Icons.Rounded.ThumbUp,
                 label = stats?.takeIf { it.likes > 0 }?.let { formatCompactCount(it.likes) } ?: "Suka",

@@ -162,4 +162,135 @@ class YouTubeRepositoryCacheTest {
         assertNotEquals(r1.items.map { it.videoId }.toSet(), r3.items.map { it.videoId }.toSet())
         assertTrue(r3.nextToken == "CONT_TOKEN_2")
     }
+
+    @Test
+    fun emptyOEmbedFallbackIsNotCachedInDetailCache() = runBlocking {
+        val oembedHits = AtomicInteger(0)
+        val fakeClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.contains("/oembed") -> {
+                        val hit = oembedHits.incrementAndGet()
+                        val body = """
+                            {
+                              "title": "Fallback Title $hit",
+                              "author_name": "Test Channel",
+                              "author_url": "https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw",
+                              "thumbnail_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+                            }
+                        """.trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(body.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(500)
+                        .message("Error")
+                        .body("{}".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val repo = YouTubeRepository(
+            httpClient = fakeClient,
+            pipedMirrors = listOf("https://mirror.test"),
+            cacheTtlMs = 60_000L
+        )
+
+        val first = repo.getVideoDetail("dQw4w9WgXcQ", forceRefresh = false)
+        assertTrue(first != null)
+        assertTrue(first?.streamUrl == null)
+        assertTrue(first?.hlsUrl == null)
+        assertTrue(first?.streamCandidates.isNullOrEmpty())
+        assertEquals(1, oembedHits.get())
+
+        val second = repo.getVideoDetail("dQw4w9WgXcQ", forceRefresh = false)
+        assertTrue(second != null)
+        assertEquals("Empty oEmbed fallback must not be cached in detailCache", 2, oembedHits.get())
+    }
+
+    @Test
+    fun playableVideoDetailIsCachedAndPreservesPerClientUserAgent() = runBlocking {
+        val playerHits = AtomicInteger(0)
+        val fakeClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                if (url.contains("/youtubei/v1/player")) {
+                    playerHits.incrementAndGet()
+                    val clientName = req.header("X-YouTube-Client-Name")
+                    val payload = when (clientName) {
+                        "5" -> """
+                            {
+                              "playabilityStatus": { "status": "OK" },
+                              "videoDetails": { "title": "Playable Test", "author": "Channel", "channelId": "UC_x5XG1OV2P6uZZ5FSM9Ttw", "lengthSeconds": "120" },
+                              "streamingData": {
+                                "hlsManifestUrl": "https://example.com/ios.m3u8"
+                              }
+                            }
+                        """.trimIndent()
+                        "28" -> """
+                            {
+                              "playabilityStatus": { "status": "OK" },
+                              "videoDetails": { "title": "Playable Test", "author": "Channel", "channelId": "UC_x5XG1OV2P6uZZ5FSM9Ttw", "lengthSeconds": "120" },
+                              "streamingData": {
+                                "formats": [
+                                  { "url": "https://example.com/vr_360.mp4", "mimeType": "video/mp4", "width": 640, "height": 360, "qualityLabel": "360p" }
+                                ]
+                              }
+                            }
+                        """.trimIndent()
+                        else -> """{ "playabilityStatus": { "status": "ERROR" } }"""
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(payload.toResponseBody("application/json".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("{}".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val repo = YouTubeRepository(
+            httpClient = fakeClient,
+            pipedMirrors = listOf("https://mirror.test"),
+            cacheTtlMs = 60_000L
+        )
+
+        val first = repo.getVideoDetail("dQw4w9WgXcQ", forceRefresh = false)
+        assertTrue(first != null)
+        assertTrue(first!!.streamCandidates.isNotEmpty())
+        val firstHits = playerHits.get()
+        assertTrue(firstHits >= 1)
+
+        val vrCandidate = first.streamCandidates.firstOrNull { it.url == "https://example.com/vr_360.mp4" }
+        val iosCandidate = first.streamCandidates.firstOrNull { it.url == "https://example.com/ios.m3u8" }
+        assertEquals(YouTubeRepository.ANDROID_VR_USER_AGENT, vrCandidate?.userAgent)
+        assertEquals(YouTubeRepository.IOS_USER_AGENT, iosCandidate?.userAgent)
+        assertTrue(iosCandidate?.isHls == true)
+
+        // Second call must hit detailCache without firing additional player requests
+        val cached = repo.getVideoDetail("dQw4w9WgXcQ", forceRefresh = false)
+        assertEquals(first, cached)
+        assertEquals(firstHits, playerHits.get())
+    }
 }

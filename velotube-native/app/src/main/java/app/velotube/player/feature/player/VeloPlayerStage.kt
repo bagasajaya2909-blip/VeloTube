@@ -9,6 +9,9 @@ import android.media.AudioManager
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -120,6 +123,7 @@ fun VeloPlayerStage(
     onRequestPip: (() -> Unit)? = null,
     onNextVideo: (() -> Unit)? = null,
     onMinimize: (() -> Unit)? = null,
+    onRetry: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -373,6 +377,13 @@ fun VeloPlayerStage(
             },
     ) {
         // Native Media3 PlayerView surface
+        var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+        DisposableEffect(Unit) {
+            onDispose {
+                playerViewRef?.player = null
+                playerViewRef = null
+            }
+        }
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -388,9 +399,11 @@ fun VeloPlayerStage(
                         AspectRatioFrameLayout.RESIZE_MODE_FIT
                     }
                     player = boundPlayer
+                    playerViewRef = this
                 }
             },
             update = { playerView ->
+                playerViewRef = playerView
                 if (playerView.player !== boundPlayer) {
                     playerView.player = boundPlayer
                 }
@@ -428,7 +441,7 @@ fun VeloPlayerStage(
         }
 
         // Buffering spinner
-        if (uiState.isBuffering && !uiState.isLocked) {
+        if (uiState.isBuffering && !uiState.isLocked && uiState.playbackError == null) {
             CircularProgressIndicator(
                 modifier = Modifier
                     .size(42.dp)
@@ -436,6 +449,61 @@ fun VeloPlayerStage(
                 color = MaterialTheme.colorScheme.primary,
                 strokeWidth = 3.dp,
             )
+        }
+
+        // Native playback error overlay with Coba Lagi + Pemutar YouTube
+        if (uiState.playbackError != null && !uiState.isPlaying) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.82f))
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = uiState.playbackError.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable { onRetry() },
+                        ) {
+                            Text(
+                                text = "Coba Lagi",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                        if (uiState.activeVideo != null) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color.White.copy(alpha = 0.18f),
+                                modifier = Modifier.clickable {
+                                    uiState.activeVideo?.let { controller.triggerWebFallback(it, null) }
+                                },
+                            ) {
+                                Text(
+                                    text = "Pemutar YouTube",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Double-tap +-10s animated ripple overlays
@@ -822,11 +890,7 @@ fun VeloPlayerStage(
 
                     IconButton(
                         onClick = {
-                            if (onNextVideo != null && uiState.durationMs > 0L) {
-                                controller.seekBy(10_000L)
-                            } else {
-                                controller.seekBy(10_000L)
-                            }
+                            controller.seekBy(10_000L)
                             seekRippleSide = 1
                             seekRippleToken++
                         },
@@ -1156,6 +1220,8 @@ private fun YouTubeWebFallbackPlayer(
     }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var isLoading by remember(safeId) { mutableStateOf(true) }
+    var webError by remember(safeId) { mutableStateOf<String?>(null) }
 
     DisposableEffect(safeId) {
         onDispose {
@@ -1168,46 +1234,140 @@ private fun YouTubeWebFallbackPlayer(
         }
     }
 
-    AndroidView(
-        modifier = modifier.background(Color.Black),
-        factory = { ctx ->
-            WebView(ctx).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                setBackgroundColor(android.graphics.Color.BLACK)
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    mediaPlaybackRequiresUserGesture = false
-                    loadWithOverviewMode = true
-                    useWideViewPort = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    Box(modifier = modifier.background(Color.Black)) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        loadWithOverviewMode = true
+                        useWideViewPort = true
+                        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    }
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(
+                            view: WebView?,
+                            url: String?,
+                            favicon: android.graphics.Bitmap?,
+                        ) {
+                            isLoading = true
+                            webError = null
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isLoading = false
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                isLoading = false
+                                webError = "Gagal memuat pemutar YouTube (${error?.errorCode ?: -1})."
+                            }
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?,
+                        ) {
+                            val code = errorResponse?.statusCode ?: 0
+                            if (request?.isForMainFrame == true && code >= 400) {
+                                isLoading = false
+                                webError = "Pemutar YouTube mengembalikan error HTTP $code."
+                            }
+                        }
+                    }
+                    loadDataWithBaseURL(
+                        "https://www.youtube-nocookie.com",
+                        html,
+                        "text/html",
+                        "utf-8",
+                        null,
+                    )
+                    tag = safeId
+                    webViewRef = this
                 }
-                webChromeClient = WebChromeClient()
-                webViewClient = WebViewClient()
-                loadDataWithBaseURL(
-                    "https://www.youtube-nocookie.com",
-                    html,
-                    "text/html",
-                    "utf-8",
-                    null,
-                )
-                webViewRef = this
+            },
+            update = { wv ->
+                if (wv.tag != safeId) {
+                    wv.tag = safeId
+                    isLoading = true
+                    webError = null
+                    wv.loadDataWithBaseURL(
+                        "https://www.youtube-nocookie.com",
+                        html,
+                        "text/html",
+                        "utf-8",
+                        null,
+                    )
+                }
+            },
+        )
+
+        if (isLoading && webError == null) {
+            CircularProgressIndicator(
+                modifier = Modifier
+                    .size(40.dp)
+                    .align(Alignment.Center),
+                color = MaterialTheme.colorScheme.primary,
+                strokeWidth = 3.dp,
+            )
+        }
+
+        if (webError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.88f))
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = webError.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable {
+                            webError = null
+                            isLoading = true
+                            webViewRef?.loadDataWithBaseURL(
+                                "https://www.youtube-nocookie.com",
+                                html,
+                                "text/html",
+                                "utf-8",
+                                null,
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = "Coba Lagi",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                }
             }
-        },
-        update = { wv ->
-            if (wv.tag != safeId) {
-                wv.tag = safeId
-                wv.loadDataWithBaseURL(
-                    "https://www.youtube-nocookie.com",
-                    html,
-                    "text/html",
-                    "utf-8",
-                    null,
-                )
-            }
-        },
-    )
+        }
+    }
 }

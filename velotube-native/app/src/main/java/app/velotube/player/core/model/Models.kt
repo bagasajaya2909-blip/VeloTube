@@ -98,13 +98,24 @@ data class YouTubeComment(
 }
 
 @Serializable
+data class StreamCandidate(
+    val url: String,
+    val userAgent: String,
+    val audioUrl: String? = null,
+    val isHls: Boolean = false,
+    val isDash: Boolean = false,
+    val label: String = "",
+)
+
+@Serializable
 data class VideoQualityOption(
     val label: String,
     val url: String,
     val mimeType: String = "video/mp4",
     val width: Int = 0,
     val height: Int = 0,
-    val isVideoOnly: Boolean = false
+    val isVideoOnly: Boolean = false,
+    val userAgent: String? = null
 )
 
 @Serializable
@@ -119,7 +130,8 @@ data class VideoDetail(
     val chapters: List<VideoChapter> = emptyList(),
     val related: List<VideoItem> = emptyList(),
     val channelAvatar: String? = null,
-    val subscriberCount: String? = null
+    val subscriberCount: String? = null,
+    val streamCandidates: List<StreamCandidate> = emptyList()
 ) {
     val description: String get() = video.description
 }

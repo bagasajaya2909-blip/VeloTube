@@ -3,8 +3,10 @@ package app.velotube.player.feature.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -13,6 +15,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -48,6 +51,7 @@ class VeloPlaybackService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var mediaSourceFactory: DefaultMediaSourceFactory? = null
     private var tickerJob: Job? = null
 
     @Volatile
@@ -85,12 +89,13 @@ class VeloPlaybackService : MediaSessionService() {
                 .setReadTimeoutMs(15_000)
                 .createDataSource()
         }
-        val mediaSourceFactory = DefaultMediaSourceFactory(
+        val factory = DefaultMediaSourceFactory(
             DefaultDataSource.Factory(this, dynamicHttpFactory),
         )
+        mediaSourceFactory = factory
 
         val exoPlayer = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(factory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -148,6 +153,7 @@ class VeloPlaybackService : MediaSessionService() {
             release()
         }
         mediaSession = null
+        mediaSourceFactory = null
         player = null
         super.onDestroy()
     }
@@ -157,6 +163,30 @@ class VeloPlaybackService : MediaSessionService() {
         if (userAgent.isNotBlank()) {
             streamUserAgent = userAgent
         }
+    }
+
+    /**
+     * Loads a video-only adaptive stream merged with a separate audio stream using
+     * [MergingMediaSource]. Caller should update [setStreamUserAgent] before invoking this.
+     */
+    fun setMergedMediaSource(
+        videoItem: MediaItem,
+        audioItem: MediaItem,
+        startPositionMs: Long = 0L,
+        playWhenReady: Boolean = true,
+    ) {
+        val exo = player ?: return
+        val factory = mediaSourceFactory ?: return
+        val videoSource = factory.createMediaSource(videoItem)
+        val audioSource = factory.createMediaSource(audioItem)
+        val merged = MergingMediaSource(videoSource, audioSource)
+        if (startPositionMs > 0L) {
+            exo.setMediaSource(merged, startPositionMs)
+        } else {
+            exo.setMediaSource(merged)
+        }
+        exo.prepare()
+        exo.playWhenReady = playWhenReady
     }
 
     /** Replaces the active SponsorBlock segments and resets skip history for the new video. */
@@ -258,11 +288,16 @@ class VeloPlaybackService : MediaSessionService() {
     }
 
     private val playerListener = object : Player.Listener {
-        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 skippedSegmentIds.clear()
                 bypassedSegmentIds.clear()
             }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            Log.e(TAG, "Playback error (${error.errorCodeName}): ${error.message}", error)
+            player?.playWhenReady = false
         }
     }
 
@@ -274,6 +309,7 @@ class VeloPlaybackService : MediaSessionService() {
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
                 .buildUpon()
                 .add(SessionCommand(CMD_SET_AUDIO_MODE, Bundle.EMPTY))
+                .add(SessionCommand(CMD_SET_USER_AGENT, Bundle.EMPTY))
                 .add(SessionCommand(CMD_SET_AB_LOOP, Bundle.EMPTY))
                 .add(SessionCommand(CMD_CLEAR_AB_LOOP, Bundle.EMPTY))
                 .add(SessionCommand(CMD_BYPASS_SEGMENT, Bundle.EMPTY))
@@ -294,6 +330,10 @@ class VeloPlaybackService : MediaSessionService() {
                 CMD_SET_AUDIO_MODE -> {
                     val enabled = args.getBoolean(EXTRA_AUDIO_MODE, false)
                     setAudioOnlyMode(enabled)
+                }
+                CMD_SET_USER_AGENT -> {
+                    val ua = args.getString(EXTRA_USER_AGENT).orEmpty()
+                    setStreamUserAgent(ua)
                 }
                 CMD_SET_AB_LOOP -> {
                     val start = if (args.containsKey(EXTRA_AB_START_MS)) args.getLong(EXTRA_AB_START_MS) else null
@@ -328,16 +368,19 @@ class VeloPlaybackService : MediaSessionService() {
     }
 
     companion object {
+        private const val TAG = "VeloPlaybackService"
         const val TICK_INTERVAL_MS = 250L
         const val SPONSOR_END_BUFFER_SEC = 0.15
 
         const val CMD_SET_AUDIO_MODE = "app.velotube.player.CMD_SET_AUDIO_MODE"
+        const val CMD_SET_USER_AGENT = "app.velotube.player.CMD_SET_USER_AGENT"
         const val CMD_SET_AB_LOOP = "app.velotube.player.CMD_SET_AB_LOOP"
         const val CMD_CLEAR_AB_LOOP = "app.velotube.player.CMD_CLEAR_AB_LOOP"
         const val CMD_BYPASS_SEGMENT = "app.velotube.player.CMD_BYPASS_SEGMENT"
         const val CMD_SPONSOR_SKIPPED = "app.velotube.player.CMD_SPONSOR_SKIPPED"
 
         const val EXTRA_AUDIO_MODE = "audio_mode"
+        const val EXTRA_USER_AGENT = "user_agent"
         const val EXTRA_AB_START_MS = "ab_start_ms"
         const val EXTRA_AB_END_MS = "ab_end_ms"
         const val EXTRA_SKIPPED_UUID = "skipped_uuid"
